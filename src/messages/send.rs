@@ -342,7 +342,12 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
 
 fn clear_nonblock(file: &File) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, 0) } < 0 {
+    let fd = file.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
