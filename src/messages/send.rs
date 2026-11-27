@@ -145,7 +145,12 @@ impl MessagesStore {
         }
         if let Some(attachment) = &mut request.attachment {
             let staged = match stage(attachment) {
-                Ok(staged) => staged,
+                Ok(staged) => {
+                    if let Some(sent) = receipt.attachment.as_mut() {
+                        sent.size_bytes = attachment.size_bytes;
+                    }
+                    staged
+                }
                 Err(error) => {
                     receipt.status = if receipt.text_status == "sent" {
                         "partial_failure"
@@ -270,6 +275,7 @@ fn validate_attachment(path: &Path) -> Result<Attachment, MessagesError> {
             "must be a regular file, not a symlink or directory",
         ));
     }
+    clear_nonblock(&file).map_err(|_| invalid("must be readable"))?;
     let size = metadata.len();
     if size == 0 || size > MAX_ATTACHMENT_BYTES {
         return Err(invalid(&format!(
@@ -321,15 +327,25 @@ fn attachment_path_is_forbidden(path: &Path) -> bool {
         || path.starts_with("/private/etc")
 }
 
-/// Opens the leaf without following a symlink there. The ancestor walk still
-/// follows, and [`resolved_path`] reads back where it landed so the denylist
-/// sees the real directory instead of the one the caller spelled.
+/// Opens the leaf without following a symlink there. `O_NONBLOCK` ensures a
+/// FIFO never hangs `open` before `metadata().is_file()` rejects it. The
+/// ancestor walk still follows, and [`resolved_path`] reads back where it
+/// landed so the denylist sees the real directory instead of the one the caller
+/// spelled.
 fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     File::options()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
+}
+
+fn clear_nonblock(file: &File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, 0) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Where the open landed, after every ancestor symlink. macOS `F_GETPATH`
@@ -499,10 +515,29 @@ fn stage(attachment: &mut Attachment) -> Result<PathBuf, std::io::Error> {
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
     }
     let file = directory.join(attachment.path.file_name().unwrap_or_default());
-    attachment.file.seek(SeekFrom::Start(0))?;
-    let mut staged = File::create(&file)?;
-    std::io::copy(&mut attachment.file, &mut staged)?;
-    Ok(file)
+    let copy_result = (|| -> std::io::Result<u64> {
+        attachment.file.seek(SeekFrom::Start(0))?;
+        let mut staged = File::options().write(true).create_new(true).open(&file)?;
+        let mut limited = (&mut attachment.file).take(MAX_ATTACHMENT_BYTES + 1);
+        std::io::copy(&mut limited, &mut staged)
+    })();
+    match copy_result {
+        Ok(copied) if copied > 0 && copied <= MAX_ATTACHMENT_BYTES => {
+            attachment.size_bytes = copied;
+            Ok(file)
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_dir_all(&directory);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("attachment must contain 1...{MAX_ATTACHMENT_BYTES} bytes"),
+            ))
+        }
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&directory);
+            Err(error)
+        }
+    }
 }
 
 fn latest_message_row_id(conn: &Connection) -> Result<i64, MessagesError> {
