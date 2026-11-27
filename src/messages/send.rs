@@ -513,12 +513,13 @@ fn stage(attachment: &mut Attachment) -> Result<PathBuf, std::io::Error> {
         .unwrap_or_default()
         .as_nanos();
     let directory = root.join(format!("{STAGING_PREFIX}{}-{stamp}", std::process::id()));
-    std::fs::create_dir(&directory)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
     }
+    #[cfg(not(unix))]
+    std::fs::create_dir(&directory)?;
     let file = directory.join(attachment.path.file_name().unwrap_or_default());
     let copy_result = (|| -> std::io::Result<u64> {
         attachment.file.seek(SeekFrom::Start(0))?;
