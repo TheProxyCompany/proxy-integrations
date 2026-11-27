@@ -9,6 +9,7 @@ repository = "https://github.com/TheProxyCompany/proxy-integrations"
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+libc = "0.2"
 rusqlite = { version = "0.39", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
