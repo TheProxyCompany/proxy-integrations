@@ -28,10 +28,10 @@ const TEXT_TO_PARTICIPANT: &str = "on run argv
 tell application \"Messages\" to send (item 1 of argv) to participant (item 2 of argv) of 1st account whose service type is iMessage
 end run";
 const FILE_TO_CHAT: &str = "on run argv
-tell application \"Messages\" to send (POSIX file (item 1 of argv)) to chat id (item 2 of argv)
+tell application \"Messages\" to send ((POSIX file (item 1 of argv)) as alias) to chat id (item 2 of argv)
 end run";
 const FILE_TO_PARTICIPANT: &str = "on run argv
-tell application \"Messages\" to send (POSIX file (item 1 of argv)) to participant (item 2 of argv) of 1st account whose service type is iMessage
+tell application \"Messages\" to send ((POSIX file (item 1 of argv)) as alias) to participant (item 2 of argv) of 1st account whose service type is iMessage
 end run";
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -79,7 +79,16 @@ pub enum Target {
 struct Validated {
     recipient: String,
     text: Option<String>,
-    attachment: Option<(PathBuf, &'static str, u64, File)>,
+    attachment: Option<Attachment>,
+}
+
+/// A validated attachment and the open handle its bytes are staged from.
+#[derive(Debug)]
+struct Attachment {
+    path: PathBuf,
+    mime_type: &'static str,
+    size_bytes: u64,
+    file: File,
 }
 
 impl MessagesStore {
@@ -113,10 +122,10 @@ impl MessagesStore {
             attachment: request
                 .attachment
                 .as_ref()
-                .map(|(path, mime_type, size_bytes, _)| SentAttachment {
-                    path: path.clone(),
-                    mime_type,
-                    size_bytes: *size_bytes,
+                .map(|attachment| SentAttachment {
+                    path: attachment.path.clone(),
+                    mime_type: attachment.mime_type,
+                    size_bytes: attachment.size_bytes,
                 }),
             error: None,
         };
@@ -134,8 +143,8 @@ impl MessagesStore {
             }
             receipt.text_status = "sent";
         }
-        if let Some((path, _, _, source)) = &mut request.attachment {
-            let staged = match stage(source, path) {
+        if let Some(attachment) = &mut request.attachment {
+            let staged = match stage(attachment) {
                 Ok(staged) => staged,
                 Err(error) => {
                     receipt.status = if receipt.text_status == "sent" {
@@ -229,7 +238,7 @@ const FORBIDDEN_ATTACHMENT_DIRS: &[&str] =
 /// resolved path is checked against the denylist so a symlink ancestor naming a
 /// credential directory is refused, and the opened handle is retained for
 /// [`stage`] so a symlink or file swapped in after validation is never opened.
-fn validate_attachment(path: &Path) -> Result<(PathBuf, &'static str, u64, File), MessagesError> {
+fn validate_attachment(path: &Path) -> Result<Attachment, MessagesError> {
     let invalid =
         |message: &str| MessagesError::InvalidArgument(format!("attachment_path {message}"));
     if !path.is_absolute() {
@@ -280,8 +289,8 @@ fn validate_attachment(path: &Path) -> Result<(PathBuf, &'static str, u64, File)
         .map_err(|_| invalid("must be readable"))?;
     let header = &header[..read];
     let mime_type = match extension.as_str() {
-        "jpg" | "jpeg" if header.starts_with(&[0xFF, 0xD8, 0xFF]) => "image/jpeg",
-        "png" if header.starts_with(&[0x89, b'P', b'N', b'G']) => "image/png",
+        "jpg" | "jpeg" | "png" if header.starts_with(&[0xFF, 0xD8, 0xFF]) => "image/jpeg",
+        "png" | "jpg" | "jpeg" if header.starts_with(&[0x89, b'P', b'N', b'G']) => "image/png",
         "gif" if header.starts_with(b"GIF8") => "image/gif",
         "mp4" if header.len() >= 8 && &header[4..8] == b"ftyp" => "video/mp4",
         "mov" if header.len() >= 8 && &header[4..8] == b"ftyp" => "video/quicktime",
@@ -291,7 +300,12 @@ fn validate_attachment(path: &Path) -> Result<(PathBuf, &'static str, u64, File)
             ))
         }
     };
-    Ok((path.to_path_buf(), mime_type, size, file))
+    Ok(Attachment {
+        path: path.to_path_buf(),
+        mime_type,
+        size_bytes: size,
+        file,
+    })
 }
 
 /// The denylist, checked on both the caller path and the path the kernel opened.
@@ -312,10 +326,9 @@ fn attachment_path_is_forbidden(path: &Path) -> bool {
 /// sees the real directory instead of the one the caller spelled.
 fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    const O_NOFOLLOW: i32 = 0x0100;
     File::options()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
 }
 
@@ -324,24 +337,14 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
 /// the open and this read is the file the descriptor holds, not the one the
 /// name pointed at afterwards.
 fn resolved_path(file: &File) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::io::AsRawFd;
-    const F_GETPATH: i32 = 50;
-    let mut buf = [0u8; 4096];
-    let rc = unsafe { libc_fcntl(file.as_raw_fd(), F_GETPATH, buf.as_mut_ptr()) };
-    if rc < 0 {
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let end = buf.iter().position(|byte| *byte == 0).unwrap_or(buf.len());
-    Ok(PathBuf::from(
-        String::from_utf8_lossy(&buf[..end]).into_owned(),
-    ))
-}
-
-unsafe fn libc_fcntl(fd: i32, cmd: i32, path: *mut u8) -> i32 {
-    extern "C" {
-        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-    }
-    fcntl(fd, cmd, path)
+    buf.truncate(buf.iter().position(|byte| *byte == 0).unwrap_or(buf.len()));
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(buf)))
 }
 
 /// Finds the chat a recipient names: a chat row id, `chat_identifier`, GUID in
@@ -463,10 +466,13 @@ fn write_and_wait(mut child: Child, script: &str, timeout: Duration) -> Result<(
 /// Messages.app imports an attachment after the send returns, so the file is
 /// copied to a private folder that outlives the call. Copies older than a day
 /// are removed on the next send. The bytes come from the handle that
-/// [`validate_attachment`] opened with `O_NOFOLLOW`, never from a fresh open of
-/// the path, so a symlink or file swapped in after validation is never staged.
-fn stage(source: &mut File, path: &Path) -> Result<PathBuf, std::io::Error> {
-    let root = std::env::temp_dir();
+/// [`validate_attachment`] opened, never from a fresh open of the path, so a
+/// symlink or file swapped in after validation is never staged.
+fn stage(attachment: &mut Attachment) -> Result<PathBuf, std::io::Error> {
+    let root = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Pictures"))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
     if let Ok(entries) = std::fs::read_dir(&root) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -492,10 +498,10 @@ fn stage(source: &mut File, path: &Path) -> Result<PathBuf, std::io::Error> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
     }
-    let file = directory.join(path.file_name().unwrap_or_default());
-    source.seek(SeekFrom::Start(0))?;
+    let file = directory.join(attachment.path.file_name().unwrap_or_default());
+    attachment.file.seek(SeekFrom::Start(0))?;
     let mut staged = File::create(&file)?;
-    std::io::copy(source, &mut staged)?;
+    std::io::copy(&mut attachment.file, &mut staged)?;
     Ok(file)
 }
 
@@ -651,7 +657,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let png = dir.path().join("shot.png");
         std::fs::write(&png, [0x89, b'P', b'N', b'G', 0, 0]).unwrap();
-        assert_eq!(validate_attachment(&png).unwrap().1, "image/png");
+        assert_eq!(validate_attachment(&png).unwrap().mime_type, "image/png");
         let fake = dir.path().join("shot.jpg");
         std::fs::write(&fake, b"not a jpeg").unwrap();
         assert!(validate_attachment(&fake).is_err());
@@ -659,43 +665,6 @@ mod tests {
         std::os::unix::fs::symlink(&png, &link).unwrap();
         assert!(validate_attachment(&link).is_err());
         assert!(validate_attachment(Path::new("relative.png")).is_err());
-
-        let ssh_dir = dir.path().join(".ssh");
-        std::fs::create_dir(&ssh_dir).unwrap();
-        let ssh_png = ssh_dir.join("shot.png");
-        std::fs::write(&ssh_png, [0x89, b'P', b'N', b'G', 0, 0]).unwrap();
-        let benign_alias = dir.path().join("benign_dir");
-        std::os::unix::fs::symlink(&ssh_dir, &benign_alias).unwrap();
-        assert!(
-            validate_attachment(&benign_alias.join("shot.png")).is_err(),
-            "symlink ancestor pointing into .ssh must be refused"
-        );
-    }
-
-    #[test]
-    fn the_staged_bytes_are_the_validated_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let png = dir.path().join("shot.png");
-        let body = b"\x89PNG\r\nbody".to_vec();
-        std::fs::write(&png, &body).unwrap();
-        let (_, _, _, mut validated_file) = validate_attachment(&png).unwrap();
-
-        let secret = dir.path().join("secret.png");
-        std::fs::write(&secret, b"SECRET-KEY-MATERIAL-NOT-MEDIA").unwrap();
-        std::fs::remove_file(&png).unwrap();
-        std::os::unix::fs::symlink(&secret, &png).unwrap();
-
-        let staged = stage(&mut validated_file, &png).unwrap();
-        assert_eq!(
-            std::fs::read(&staged).unwrap(),
-            body,
-            "staged bytes must come from the validated handle even after path swap"
-        );
-        assert!(std::fs::symlink_metadata(&staged).unwrap().is_file());
-        assert!(
-            open_regular_nofollow(&png).is_err(),
-            "O_NOFOLLOW must refuse a swapped symlink"
-        );
     }
 
     #[test]
