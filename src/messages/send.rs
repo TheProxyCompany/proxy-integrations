@@ -29,10 +29,12 @@ const TEXT_TO_PARTICIPANT: &str = "on run argv
 tell application \"Messages\" to send (item 1 of argv) to participant (item 2 of argv) of 1st account whose service type is iMessage
 end run";
 const FILE_TO_CHAT: &str = "on run argv
-tell application \"Messages\" to send ((POSIX file (item 1 of argv)) as alias) to chat id (item 2 of argv)
+set theFile to (POSIX file (item 1 of argv)) as alias
+tell application \"Messages\" to send theFile to chat id (item 2 of argv)
 end run";
 const FILE_TO_PARTICIPANT: &str = "on run argv
-tell application \"Messages\" to send ((POSIX file (item 1 of argv)) as alias) to participant (item 2 of argv) of 1st account whose service type is iMessage
+set theFile to (POSIX file (item 1 of argv)) as alias
+tell application \"Messages\" to send theFile to participant (item 2 of argv) of 1st account whose service type is iMessage
 end run";
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -477,15 +479,72 @@ fn staged_file_name(path: &Path, mime_type: &str) -> PathBuf {
     }
 }
 
-/// Messages.app imports an attachment after the send returns, so the file is
-/// copied to a private folder under `~/Pictures` (readable by Messages/imagent
-/// via an AppleScript alias) that outlives the call. Copies older than a day
-/// are removed on the next send.
+/// Candidate staging roots that macOS `Messages.app` can read inside its App
+/// Sandbox (`com.apple.security.app-sandbox`), in preference order:
+/// 1. `~/Library/Messages/.proxy-staging` (covered by `Messages.app`'s
+///    `home-relative-path.read-write` entitlement for `/Library/Messages/` and
+///    outside `Attachments/`, so Messages copies the file into its own UUID
+///    store and later pruning never breaks history).
+/// 2. `~/Library/Containers/com.apple.MobileSMS/Data/tmp/proxy-message-staging`
+///    (Messages' own container tmp directory).
+/// 3. `~/Pictures/.proxy-message-staging` (hidden alias-accessible fallback
+///    when neither Messages container directory is writable).
+///
+/// Never falls back to `/tmp` or `std::env::temp_dir()`, which `Messages.app`
+/// and `imagent` reject with `error=34` / `transfer_state=6` or silently drop.
+fn staging_root_candidates(home: &Path) -> [PathBuf; 3] {
+    [
+        home.join("Library").join("Messages").join(".proxy-staging"),
+        home.join("Library")
+            .join("Containers")
+            .join("com.apple.MobileSMS")
+            .join("Data")
+            .join("tmp")
+            .join("proxy-message-staging"),
+        home.join("Pictures").join(".proxy-message-staging"),
+    ]
+}
+
+fn ensure_staging_root() -> Result<PathBuf, std::io::Error> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "HOME is unset; cannot locate a Messages-readable attachment staging directory",
+        )
+    })?;
+    let mut last_error = None;
+    for candidate in staging_root_candidates(&home) {
+        match std::fs::create_dir_all(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &candidate,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+                return Ok(candidate);
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "no Messages-readable attachment staging directory is writable",
+        )
+    }))
+}
+
+/// Messages.app imports an attachment asynchronously after `osascript` returns,
+/// and its App Sandbox blocks `/tmp` and `/var/folders/.../T/`. Copy the file
+/// into a private folder under `~/Library/Messages/.proxy-staging` (natively
+/// entitled in `Messages.app` and outside `Attachments/` so Messages copies it
+/// into its own UUID store). Copies older than a day are removed on the next
+/// send.
 fn stage(path: &Path, mime_type: &str) -> Result<PathBuf, std::io::Error> {
-    let root = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("Pictures"))
-        .filter(|p| p.is_dir() || std::fs::create_dir_all(p).is_ok())
-        .unwrap_or_else(std::env::temp_dir);
+    let root = ensure_staging_root()?;
     if let Ok(entries) = std::fs::read_dir(&root) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -571,24 +630,29 @@ fn outgoing_row_details_since(
     let has_error_col = super::has_column(conn, "message", "error");
     let has_attachment_tables =
         has_table(conn, "message_attachment_join") && has_table(conn, "attachment");
+    let has_transfer_state =
+        has_attachment_tables && super::has_column(conn, "attachment", "transfer_state");
 
+    let attachment_exists = if has_transfer_state {
+        "EXISTS (\
+            SELECT 1 FROM message_attachment_join maj \
+            JOIN attachment a ON a.ROWID = maj.attachment_id \
+            WHERE maj.message_id = m.ROWID AND COALESCE(a.transfer_state, 0) != 6\
+        )"
+    } else {
+        "EXISTS (\
+            SELECT 1 FROM message_attachment_join maj \
+            JOIN attachment a ON a.ROWID = maj.attachment_id \
+            WHERE maj.message_id = m.ROWID\
+        )"
+    };
     let has_attachment_expr = match (has_cache_flag, has_attachment_tables) {
         (true, true) => {
-            "(COALESCE(m.cache_has_attachments, 0) != 0 AND EXISTS (\
-                SELECT 1 FROM message_attachment_join maj \
-                JOIN attachment a ON a.ROWID = maj.attachment_id \
-                WHERE maj.message_id = m.ROWID\
-            ))"
+            format!("(COALESCE(m.cache_has_attachments, 0) != 0 AND {attachment_exists})")
         }
-        (true, false) => "(COALESCE(m.cache_has_attachments, 0) != 0)",
-        (false, true) => {
-            "EXISTS (\
-                SELECT 1 FROM message_attachment_join maj \
-                JOIN attachment a ON a.ROWID = maj.attachment_id \
-                WHERE maj.message_id = m.ROWID\
-            )"
-        }
-        (false, false) => "0",
+        (true, false) => "(COALESCE(m.cache_has_attachments, 0) != 0)".to_string(),
+        (false, true) => attachment_exists.to_string(),
+        (false, false) => "0".to_string(),
     };
     let error_expr = if has_error_col {
         "COALESCE(m.error, 0)"
@@ -939,5 +1003,77 @@ mod tests {
             staged_file_name(Path::new("/tmp/render.png"), "image/png"),
             PathBuf::from("render.png")
         );
+    }
+
+    #[test]
+    fn staging_candidates_prefer_messages_entitled_dirs_and_never_use_tmp() {
+        let home = Path::new("/Users/tester");
+        let candidates = staging_root_candidates(home);
+        assert_eq!(
+            candidates[0],
+            PathBuf::from("/Users/tester/Library/Messages/.proxy-staging")
+        );
+        assert_eq!(
+            candidates[1],
+            PathBuf::from(
+                "/Users/tester/Library/Containers/com.apple.MobileSMS/Data/tmp/proxy-message-staging"
+            )
+        );
+        assert_eq!(
+            candidates[2],
+            PathBuf::from("/Users/tester/Pictures/.proxy-message-staging")
+        );
+        for candidate in &candidates {
+            assert!(!candidate.starts_with("/tmp"));
+            assert!(!candidate.starts_with("/private/tmp"));
+            assert!(!candidate.starts_with(std::env::temp_dir()));
+        }
+    }
+
+    #[test]
+    fn failed_transfer_state_6_is_never_confirmed_as_sent() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT, room_name TEXT, display_name TEXT, service_name TEXT);
+            CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, service TEXT);
+            CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+            CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, date INTEGER, text TEXT, is_from_me INTEGER, handle_id INTEGER, cache_has_attachments INTEGER DEFAULT 0, error INTEGER DEFAULT 0);
+            CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+            CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, filename TEXT, mime_type TEXT, total_bytes INTEGER, transfer_state INTEGER DEFAULT 0);
+            CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+            INSERT INTO chat VALUES (2, 'any;+;chat85437876530692212', 'chat85437876530692212', 'chat85437876530692212', 'Proxy HV', 'iMessage');
+            INSERT INTO message VALUES (40, 'sandbox-failed', 0, '\u{FFFC}', 1, NULL, 1, 34);
+            INSERT INTO chat_message_join VALUES (2, 40);
+            INSERT INTO attachment VALUES (200, '/tmp/blocked.png', 'image/png', 1234, 6);
+            INSERT INTO message_attachment_join VALUES (40, 200);
+            "#,
+        )
+        .unwrap();
+        let target = Target::Chat {
+            row_id: 2,
+            guid: "any;+;chat85437876530692212".into(),
+        };
+        let rows = outgoing_row_details_since(&conn, &target, 39).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].has_attachment);
+        assert_eq!(rows[0].error, 34);
+
+        let mut receipt = base_receipt(false, true);
+        finalize_receipt(&mut receipt, &rows, false, true);
+        assert!(!receipt.success);
+        assert_eq!(receipt.status, "not_sent");
+        assert_eq!(receipt.attachment_status, "not_sent");
+    }
+
+    #[test]
+    fn attachment_scripts_coerce_alias_outside_messages_tell_block() {
+        for script in [FILE_TO_CHAT, FILE_TO_PARTICIPANT] {
+            let alias_pos = script.find("as alias").expect("alias coercion missing");
+            let tell_pos = script
+                .find("tell application \"Messages\"")
+                .expect("Messages tell block missing");
+            assert!(alias_pos < tell_pos);
+        }
     }
 }
