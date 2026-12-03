@@ -58,12 +58,13 @@ pub struct SendReceipt {
     pub recipient: String,
     pub chat_guid: Option<String>,
     pub transport: &'static str,
-    /// `sent`, `not_sent`, `partial_failure` or `unconfirmed`.
+    /// `sent`, `not_sent`, `partial_failure`, `unconfirmed` or `unknown`.
     pub status: &'static str,
     /// `sent`, `not_requested`, `not_sent` or `unknown`.
     pub text_status: &'static str,
+    /// `sent`, `not_requested`, `not_sent` or `unknown`.
     pub attachment_status: &'static str,
-    /// `confirmed` when the outgoing row was read back from chat.db.
+    /// `confirmed` when the outgoing row was read back from chat.db, otherwise `unconfirmed`.
     pub delivery_status: &'static str,
     pub message_row_ids: Vec<i64>,
     pub retry_safe: bool,
@@ -132,6 +133,7 @@ impl MessagesStore {
             };
             if let Err(error) = send_with_messages(script, text, &target) {
                 receipt.text_status = "unknown";
+                receipt.status = "unknown";
                 receipt.error = Some(error);
                 return Ok(receipt);
             }
@@ -159,7 +161,7 @@ impl MessagesStore {
                 receipt.status = if receipt.text_status == "sent" {
                     "partial_failure"
                 } else {
-                    "not_sent"
+                    "unknown"
                 };
                 receipt.error = Some(error);
                 return Ok(receipt);
@@ -175,6 +177,12 @@ impl MessagesStore {
                 receipt.success = false;
                 receipt.status = "unconfirmed";
                 receipt.delivery_status = "unconfirmed";
+                if expect_text {
+                    receipt.text_status = "unknown";
+                }
+                if expect_attachment {
+                    receipt.attachment_status = "unknown";
+                }
                 receipt.error = Some(format!(
                     "Messages accepted the send, but Proxy could not read chat.db to confirm it: {error}. Check Messages before sending again."
                 ));
@@ -219,8 +227,9 @@ fn validate(request: SendRequest) -> Result<Validated, MessagesError> {
     })
 }
 
-/// The file must be a regular local JPEG, PNG, GIF, MP4 or MOV whose header
-/// matches its extension. Messages.app checks the media again when it imports.
+/// The file must be a regular local JPEG, PNG, GIF, MP4 or MOV whose content
+/// header verifies as a supported media type (JPEG/PNG extensions are normalized
+/// when staged). Messages.app checks the media again when it imports.
 fn validate_attachment(path: &Path) -> Result<(PathBuf, &'static str, u64), MessagesError> {
     let invalid =
         |message: &str| MessagesError::InvalidArgument(format!("attachment_path {message}"));
@@ -278,7 +287,7 @@ fn validate_attachment(path: &Path) -> Result<(PathBuf, &'static str, u64), Mess
         "mov" if header.len() >= 8 && &header[4..8] == b"ftyp" => "video/quicktime",
         _ => {
             return Err(invalid(
-                "must be a JPEG, PNG, GIF, MP4 or MOV whose contents match its extension",
+                "must be a JPEG, PNG, GIF, MP4 or MOV whose file header matches a supported media type",
             ))
         }
     };
@@ -402,10 +411,32 @@ fn write_and_wait(mut child: Child, script: &str, timeout: Duration) -> Result<(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachmentImport {
+    None,
+    Pending,
+    Imported,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OutgoingRow {
     row_id: i64,
-    has_attachment: bool,
+    attachment: AttachmentImport,
     error: i64,
+}
+
+fn mark_unconfirmed(receipt: &mut SendReceipt, partial: bool) {
+    receipt.success = false;
+    receipt.delivery_status = "unconfirmed";
+    receipt.status = if partial {
+        "partial_failure"
+    } else {
+        "unconfirmed"
+    };
+    receipt.error = Some(format!(
+        "Messages accepted the send, but delivery was not confirmed within {}s. Check Messages before sending again.",
+        CONFIRM_TIMEOUT.as_secs()
+    ));
 }
 
 fn finalize_receipt(
@@ -414,68 +445,71 @@ fn finalize_receipt(
     expect_text: bool,
     expect_attachment: bool,
 ) {
-    let expected = usize::from(expect_text) + usize::from(expect_attachment);
     receipt.message_row_ids = rows.iter().map(|row| row.row_id).collect();
-    let attachment_confirmed =
-        !expect_attachment || rows.iter().any(|row| row.has_attachment && row.error == 0);
-    let text_row_ok = rows.iter().any(|row| !row.has_attachment && row.error == 0);
-    let text_confirmed = !expect_text || text_row_ok;
+    let text_row_ok = rows
+        .iter()
+        .any(|row| row.attachment == AttachmentImport::None && row.error == 0);
+    let text_failed = rows
+        .iter()
+        .any(|row| row.attachment == AttachmentImport::None && row.error != 0);
+    let attachment_row_ok = rows
+        .iter()
+        .any(|row| row.attachment == AttachmentImport::Imported);
+    let attachment_failed = rows
+        .iter()
+        .any(|row| row.attachment == AttachmentImport::Failed);
 
-    if rows.len() >= expected && attachment_confirmed && text_confirmed {
+    if expect_text {
+        receipt.text_status = if text_row_ok {
+            "sent"
+        } else if text_failed {
+            "not_sent"
+        } else {
+            "unknown"
+        };
+    }
+    if expect_attachment {
+        receipt.attachment_status = if attachment_row_ok {
+            "sent"
+        } else if attachment_failed {
+            "not_sent"
+        } else {
+            "unknown"
+        };
+    }
+
+    let text_confirmed = !expect_text || text_row_ok;
+    let attachment_confirmed = !expect_attachment || attachment_row_ok;
+    let any_sent = (expect_text && text_row_ok) || (expect_attachment && attachment_row_ok);
+    let any_failed = (expect_text && !text_row_ok && text_failed)
+        || (expect_attachment && !attachment_row_ok && attachment_failed);
+
+    if text_confirmed && attachment_confirmed {
         receipt.success = true;
         receipt.status = "sent";
         receipt.delivery_status = "confirmed";
-    } else if expect_attachment && !attachment_confirmed {
+    } else if any_failed {
         receipt.success = false;
         receipt.delivery_status = "unconfirmed";
-        if rows.len() >= expected {
-            receipt.attachment_status = "not_sent";
-            receipt.status = if expect_text && text_row_ok {
-                "partial_failure"
-            } else {
-                "not_sent"
-            };
-            receipt.error = Some(
-                "Messages failed to attach the file. Check Messages and try sending it again."
-                    .into(),
-            );
-        } else {
-            receipt.attachment_status = "unknown";
-            receipt.status = if expect_text && text_row_ok {
-                "partial_failure"
-            } else {
-                "unconfirmed"
-            };
-            receipt.error = Some(format!(
-                "Messages accepted the send, but delivery was not confirmed within {}s. Check Messages before sending again.",
-                CONFIRM_TIMEOUT.as_secs()
-            ));
-        }
-    } else if rows.len() >= expected {
-        receipt.success = false;
-        receipt.delivery_status = "unconfirmed";
-        if expect_text && !text_row_ok {
-            receipt.text_status = "not_sent";
-        }
-        receipt.status = if expect_attachment && attachment_confirmed {
+        receipt.status = if any_sent {
             "partial_failure"
         } else {
             "not_sent"
         };
-        receipt.error =
-            Some("Messages failed to send the message. Check Messages and try again.".into());
+        receipt.error = Some(
+            if expect_attachment && !attachment_row_ok && attachment_failed {
+                "Messages failed to attach the file. Check Messages and try sending it again."
+                    .into()
+            } else {
+                "Messages failed to send the message. Check Messages and try again.".into()
+            },
+        );
     } else {
-        receipt.success = false;
-        receipt.delivery_status = "unconfirmed";
-        receipt.status = "unconfirmed";
-        receipt.error = Some(format!(
-            "Messages accepted the send, but delivery was not confirmed within {}s. Check Messages before sending again.",
-            CONFIRM_TIMEOUT.as_secs()
-        ));
+        mark_unconfirmed(receipt, any_sent);
     }
 }
 
-fn staged_file_name(path: &Path, mime_type: &str) -> PathBuf {
+fn importable_file_name(path: &Path, mime_type: &str) -> PathBuf {
     let file_name = PathBuf::from(path.file_name().unwrap_or_default());
     let ext = file_name
         .extension()
@@ -543,7 +577,7 @@ fn stage(path: &Path, mime_type: &str) -> Result<PathBuf, std::io::Error> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
     }
-    let file = directory.join(staged_file_name(path, mime_type));
+    let file = directory.join(importable_file_name(path, mime_type));
     if let Err(error) = std::fs::copy(path, &file) {
         let _ = std::fs::remove_dir_all(&directory);
         return Err(error);
@@ -569,26 +603,49 @@ fn confirm(
     expect_text: bool,
     expect_attachment: bool,
 ) -> Result<Vec<OutgoingRow>, MessagesError> {
-    let expected = usize::from(expect_text) + usize::from(expect_attachment);
     let deadline = Instant::now() + CONFIRM_TIMEOUT;
     loop {
         let rows = outgoing_row_details_since(conn, target, baseline)?;
-        let attachment_ready =
-            !expect_attachment || rows.iter().any(|row| row.has_attachment && row.error == 0);
-        let text_ready =
-            !expect_text || rows.iter().any(|row| !row.has_attachment && row.error == 0);
-        let confirmed = rows.len() >= expected && attachment_ready && text_ready;
-        let failed = (expect_text
-            && !text_ready
-            && rows.iter().any(|row| !row.has_attachment && row.error != 0))
-            || (expect_attachment
-                && !attachment_ready
-                && rows.iter().any(|row| row.has_attachment && row.error != 0));
-        if confirmed || failed || Instant::now() >= deadline {
+        let text_ready = rows
+            .iter()
+            .any(|row| row.attachment == AttachmentImport::None && row.error == 0);
+        let text_failed = rows
+            .iter()
+            .any(|row| row.attachment == AttachmentImport::None && row.error != 0);
+        let attachment_ready = rows
+            .iter()
+            .any(|row| row.attachment == AttachmentImport::Imported);
+        let attachment_failed = rows
+            .iter()
+            .any(|row| row.attachment == AttachmentImport::Failed);
+        let text_done = !expect_text || text_ready || text_failed;
+        let attachment_done = !expect_attachment || attachment_ready || attachment_failed;
+        if (text_done && attachment_done) || Instant::now() >= deadline {
             return Ok(rows);
         }
         std::thread::sleep(POLL_INTERVAL);
     }
+}
+
+macro_rules! attachment_import_case {
+    () => {
+        "CASE
+            WHEN COALESCE(m.cache_has_attachments, 0) = 0 THEN 0
+            WHEN COALESCE(m.error, 0) != 0 OR EXISTS (
+                SELECT 1 FROM message_attachment_join maj
+                JOIN attachment a ON a.ROWID = maj.attachment_id
+                WHERE maj.message_id = m.ROWID AND COALESCE(a.transfer_state, 0) = 6
+            ) THEN 3
+            WHEN EXISTS (
+                SELECT 1 FROM message_attachment_join maj
+                JOIN attachment a ON a.ROWID = maj.attachment_id
+                WHERE maj.message_id = m.ROWID
+                  AND COALESCE(a.transfer_state, 0) != 6
+                  AND a.filename LIKE '%/Library/Messages/Attachments/%'
+            ) THEN 2
+            ELSE 1
+        END"
+    };
 }
 
 fn outgoing_row_details_since(
@@ -598,42 +655,44 @@ fn outgoing_row_details_since(
 ) -> Result<Vec<OutgoingRow>, MessagesError> {
     let (sql, value) = match target {
         Target::Chat { row_id, .. } => (
-            "SELECT m.ROWID,
-                    (COALESCE(m.cache_has_attachments, 0) != 0 AND EXISTS (
-                        SELECT 1 FROM message_attachment_join maj
-                        JOIN attachment a ON a.ROWID = maj.attachment_id
-                        WHERE maj.message_id = m.ROWID AND COALESCE(a.transfer_state, 0) != 6
-                    )),
-                    COALESCE(m.error, 0)
-             FROM message m
-             JOIN chat_message_join j ON j.message_id = m.ROWID
-             WHERE m.is_from_me = 1 AND m.ROWID > ?1 AND j.chat_id = ?2
-             ORDER BY m.ROWID",
+            concat!(
+                "SELECT m.ROWID, ",
+                attachment_import_case!(),
+                ", COALESCE(m.error, 0)
+                 FROM message m
+                 JOIN chat_message_join j ON j.message_id = m.ROWID
+                 WHERE m.is_from_me = 1 AND m.ROWID > ?1 AND j.chat_id = ?2
+                 ORDER BY m.ROWID"
+            ),
             rusqlite::types::Value::Integer(*row_id),
         ),
         Target::Participant(handle) => (
-            "SELECT DISTINCT m.ROWID,
-                    (COALESCE(m.cache_has_attachments, 0) != 0 AND EXISTS (
-                        SELECT 1 FROM message_attachment_join maj
-                        JOIN attachment a ON a.ROWID = maj.attachment_id
-                        WHERE maj.message_id = m.ROWID AND COALESCE(a.transfer_state, 0) != 6
-                    )),
-                    COALESCE(m.error, 0)
-             FROM message m
-             JOIN chat_message_join j ON j.message_id = m.ROWID
-             JOIN chat_handle_join chj ON chj.chat_id = j.chat_id
-             JOIN handle h ON h.ROWID = chj.handle_id
-             WHERE m.is_from_me = 1 AND m.ROWID > ?1 AND LOWER(h.id) = LOWER(?2)
-             ORDER BY m.ROWID",
+            concat!(
+                "SELECT DISTINCT m.ROWID, ",
+                attachment_import_case!(),
+                ", COALESCE(m.error, 0)
+                 FROM message m
+                 JOIN chat_message_join j ON j.message_id = m.ROWID
+                 JOIN chat_handle_join chj ON chj.chat_id = j.chat_id
+                 JOIN handle h ON h.ROWID = chj.handle_id
+                 WHERE m.is_from_me = 1 AND m.ROWID > ?1 AND LOWER(h.id) = LOWER(?2)
+                 ORDER BY m.ROWID"
+            ),
             rusqlite::types::Value::Text(handle.clone()),
         ),
     };
     let mut statement = conn.prepare(sql)?;
     let rows = statement
         .query_map(params![baseline, value], |row| {
+            let attachment = match row.get::<_, i64>(1)? {
+                0 => AttachmentImport::None,
+                1 => AttachmentImport::Pending,
+                2 => AttachmentImport::Imported,
+                _ => AttachmentImport::Failed,
+            };
             Ok(OutgoingRow {
                 row_id: row.get::<_, i64>(0)?,
-                has_attachment: row.get::<_, i64>(1)? != 0,
+                attachment,
                 error: row.get::<_, i64>(2)?,
             })
         })?
