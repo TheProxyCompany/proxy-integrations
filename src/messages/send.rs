@@ -423,6 +423,65 @@ struct OutgoingRow {
     error: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegState {
+    NotRequested,
+    Confirmed,
+    Failed,
+    Unknown,
+}
+
+impl LegState {
+    fn as_status(self) -> &'static str {
+        match self {
+            Self::NotRequested => "not_requested",
+            Self::Confirmed => "sent",
+            Self::Failed => "not_sent",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LegOutcomes {
+    text: LegState,
+    attachment: LegState,
+}
+
+fn leg_outcomes(rows: &[OutgoingRow], expect_text: bool, expect_attachment: bool) -> LegOutcomes {
+    let text = if !expect_text {
+        LegState::NotRequested
+    } else if rows
+        .iter()
+        .any(|row| row.attachment == AttachmentImport::None && row.error == 0)
+    {
+        LegState::Confirmed
+    } else if rows
+        .iter()
+        .any(|row| row.attachment == AttachmentImport::None && row.error != 0)
+    {
+        LegState::Failed
+    } else {
+        LegState::Unknown
+    };
+    let attachment = if !expect_attachment {
+        LegState::NotRequested
+    } else if rows
+        .iter()
+        .any(|row| row.attachment == AttachmentImport::Imported && row.error == 0)
+    {
+        LegState::Confirmed
+    } else if rows
+        .iter()
+        .any(|row| row.attachment == AttachmentImport::Failed)
+    {
+        LegState::Failed
+    } else {
+        LegState::Unknown
+    };
+    LegOutcomes { text, attachment }
+}
+
 fn mark_unconfirmed(receipt: &mut SendReceipt, partial: bool) {
     receipt.success = false;
     receipt.delivery_status = "unconfirmed";
@@ -444,66 +503,36 @@ fn finalize_receipt(
     expect_attachment: bool,
 ) {
     receipt.message_row_ids = rows.iter().map(|row| row.row_id).collect();
-    let text_row_ok = rows
-        .iter()
-        .any(|row| row.attachment == AttachmentImport::None && row.error == 0);
-    let text_failed = rows
-        .iter()
-        .any(|row| row.attachment == AttachmentImport::None && row.error != 0);
-    let attachment_row_ok = rows
-        .iter()
-        .any(|row| row.attachment == AttachmentImport::Imported);
-    let attachment_failed = rows
-        .iter()
-        .any(|row| row.attachment == AttachmentImport::Failed);
+    let outcomes = leg_outcomes(rows, expect_text, expect_attachment);
+    receipt.text_status = outcomes.text.as_status();
+    receipt.attachment_status = outcomes.attachment.as_status();
 
-    if expect_text {
-        receipt.text_status = if text_row_ok {
-            "sent"
-        } else if text_failed {
-            "not_sent"
-        } else {
-            "unknown"
-        };
-    }
-    if expect_attachment {
-        receipt.attachment_status = if attachment_row_ok {
-            "sent"
-        } else if attachment_failed {
-            "not_sent"
-        } else {
-            "unknown"
-        };
-    }
+    let legs = [outcomes.text, outcomes.attachment];
+    let any_confirmed = legs.contains(&LegState::Confirmed);
+    let any_failed = legs.contains(&LegState::Failed);
+    let any_unknown = legs.contains(&LegState::Unknown);
 
-    let text_confirmed = !expect_text || text_row_ok;
-    let attachment_confirmed = !expect_attachment || attachment_row_ok;
-    let any_sent = (expect_text && text_row_ok) || (expect_attachment && attachment_row_ok);
-    let any_failed = (expect_text && !text_row_ok && text_failed)
-        || (expect_attachment && !attachment_row_ok && attachment_failed);
-
-    if text_confirmed && attachment_confirmed {
+    if any_confirmed && !any_failed && !any_unknown {
         receipt.success = true;
         receipt.status = "sent";
         receipt.delivery_status = "confirmed";
-    } else if any_failed {
+    } else if !any_failed {
+        mark_unconfirmed(receipt, any_confirmed);
+    } else {
         receipt.success = false;
         receipt.delivery_status = "unconfirmed";
-        receipt.status = if any_sent {
+        receipt.status = if any_confirmed {
             "partial_failure"
+        } else if any_unknown {
+            "unconfirmed"
         } else {
             "not_sent"
         };
-        receipt.error = Some(
-            if expect_attachment && !attachment_row_ok && attachment_failed {
-                "Messages failed to attach the file. Check Messages and try sending it again."
-                    .into()
-            } else {
-                "Messages failed to send the message. Check Messages and try again.".into()
-            },
-        );
-    } else {
-        mark_unconfirmed(receipt, any_sent);
+        receipt.error = Some(if outcomes.attachment == LegState::Failed {
+            "Messages failed to attach the file. Check Messages and try sending it again.".into()
+        } else {
+            "Messages failed to send the message. Check Messages and try again.".into()
+        });
     }
 }
 
@@ -604,21 +633,10 @@ fn confirm(
     let deadline = Instant::now() + CONFIRM_TIMEOUT;
     loop {
         let rows = outgoing_row_details_since(conn, target, baseline)?;
-        let text_ready = rows
-            .iter()
-            .any(|row| row.attachment == AttachmentImport::None && row.error == 0);
-        let text_failed = rows
-            .iter()
-            .any(|row| row.attachment == AttachmentImport::None && row.error != 0);
-        let attachment_ready = rows
-            .iter()
-            .any(|row| row.attachment == AttachmentImport::Imported);
-        let attachment_failed = rows
-            .iter()
-            .any(|row| row.attachment == AttachmentImport::Failed);
-        let text_done = !expect_text || text_ready || text_failed;
-        let attachment_done = !expect_attachment || attachment_ready || attachment_failed;
-        if (text_done && attachment_done) || Instant::now() >= deadline {
+        let outcomes = leg_outcomes(&rows, expect_text, expect_attachment);
+        if (outcomes.text != LegState::Unknown && outcomes.attachment != LegState::Unknown)
+            || Instant::now() >= deadline
+        {
             return Ok(rows);
         }
         std::thread::sleep(POLL_INTERVAL);
