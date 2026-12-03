@@ -19,6 +19,7 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STAGING_PREFIX: &str = "proxy-message-";
 const STAGING_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+static SEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const TEXT_TO_CHAT: &str = "on run argv
 tell application \"Messages\" to send (item 1 of argv) to chat id (item 2 of argv)
@@ -27,10 +28,12 @@ const TEXT_TO_PARTICIPANT: &str = "on run argv
 tell application \"Messages\" to send (item 1 of argv) to participant (item 2 of argv) of 1st account whose service type is iMessage
 end run";
 const FILE_TO_CHAT: &str = "on run argv
-tell application \"Messages\" to send ((POSIX file (item 1 of argv)) as alias) to chat id (item 2 of argv)
+set theFile to (POSIX file (item 1 of argv)) as alias
+tell application \"Messages\" to send theFile to chat id (item 2 of argv)
 end run";
 const FILE_TO_PARTICIPANT: &str = "on run argv
-tell application \"Messages\" to send ((POSIX file (item 1 of argv)) as alias) to participant (item 2 of argv) of 1st account whose service type is iMessage
+set theFile to (POSIX file (item 1 of argv)) as alias
+tell application \"Messages\" to send theFile to participant (item 2 of argv) of 1st account whose service type is iMessage
 end run";
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -55,12 +58,13 @@ pub struct SendReceipt {
     pub recipient: String,
     pub chat_guid: Option<String>,
     pub transport: &'static str,
-    /// `sent`, `not_sent`, `partial_failure` or `unconfirmed`.
+    /// `sent`, `not_sent`, `partial_failure`, `unconfirmed` or `unknown`.
     pub status: &'static str,
     /// `sent`, `not_requested`, `not_sent` or `unknown`.
     pub text_status: &'static str,
+    /// `sent`, `not_requested`, `not_sent` or `unknown`.
     pub attachment_status: &'static str,
-    /// `confirmed` when the outgoing row was read back from chat.db.
+    /// `confirmed` when the outgoing row was read back from chat.db, otherwise `unconfirmed`.
     pub delivery_status: &'static str,
     pub message_row_ids: Vec<i64>,
     pub retry_safe: bool,
@@ -120,6 +124,7 @@ impl MessagesStore {
             error: None,
         };
 
+        let _send_guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let baseline = latest_message_row_id(&conn)?;
         if let Some(text) = &request.text {
             let script = match target {
@@ -128,13 +133,14 @@ impl MessagesStore {
             };
             if let Err(error) = send_with_messages(script, text, &target) {
                 receipt.text_status = "unknown";
+                receipt.status = "unknown";
                 receipt.error = Some(error);
                 return Ok(receipt);
             }
             receipt.text_status = "sent";
         }
-        if let Some((path, _, _)) = &request.attachment {
-            let staged = match stage(path) {
+        if let Some((path, mime_type, _)) = &request.attachment {
+            let staged = match stage(path, mime_type) {
                 Ok(staged) => staged,
                 Err(error) => {
                     receipt.status = if receipt.text_status == "sent" {
@@ -155,7 +161,7 @@ impl MessagesStore {
                 receipt.status = if receipt.text_status == "sent" {
                     "partial_failure"
                 } else {
-                    "not_sent"
+                    "unknown"
                 };
                 receipt.error = Some(error);
                 return Ok(receipt);
@@ -163,21 +169,24 @@ impl MessagesStore {
             receipt.attachment_status = "sent";
         }
 
-        let expected =
-            usize::from(request.text.is_some()) + usize::from(request.attachment.is_some());
-        receipt.message_row_ids = confirm(&conn, &target, baseline, expected)?;
-        if receipt.message_row_ids.len() >= expected {
-            receipt.success = true;
-            receipt.status = "sent";
-            receipt.delivery_status = "confirmed";
-        } else {
-            receipt.status = "unconfirmed";
-            receipt.error = Some(format!(
-                "Messages accepted the send but {} of {} outgoing rows appeared in chat.db within {}s",
-                receipt.message_row_ids.len(),
-                expected,
-                CONFIRM_TIMEOUT.as_secs()
-            ));
+        let expect_text = request.text.is_some();
+        let expect_attachment = request.attachment.is_some();
+        match confirm(&conn, &target, baseline, expect_text, expect_attachment) {
+            Ok(rows) => finalize_receipt(&mut receipt, &rows, expect_text, expect_attachment),
+            Err(error) => {
+                receipt.success = false;
+                receipt.status = "unconfirmed";
+                receipt.delivery_status = "unconfirmed";
+                if expect_text {
+                    receipt.text_status = "unknown";
+                }
+                if expect_attachment {
+                    receipt.attachment_status = "unknown";
+                }
+                receipt.error = Some(format!(
+                    "Messages accepted the send, but Proxy could not read chat.db to confirm it: {error}. Check Messages before sending again."
+                ));
+            }
         }
         Ok(receipt)
     }
@@ -218,8 +227,9 @@ fn validate(request: SendRequest) -> Result<Validated, MessagesError> {
     })
 }
 
-/// The file must be a regular local JPEG, PNG, GIF, MP4 or MOV whose header
-/// matches its extension. Messages.app checks the media again when it imports.
+/// The file must be a regular local JPEG, PNG, GIF, MP4 or MOV whose content
+/// header verifies as a supported media type (JPEG/PNG extensions are normalized
+/// when staged). Messages.app checks the media again when it imports.
 fn validate_attachment(path: &Path) -> Result<(PathBuf, &'static str, u64), MessagesError> {
     let invalid =
         |message: &str| MessagesError::InvalidArgument(format!("attachment_path {message}"));
@@ -275,11 +285,9 @@ fn validate_attachment(path: &Path) -> Result<(PathBuf, &'static str, u64), Mess
         "gif" if header.starts_with(b"GIF8") => "image/gif",
         "mp4" if header.len() >= 8 && &header[4..8] == b"ftyp" => "video/mp4",
         "mov" if header.len() >= 8 && &header[4..8] == b"ftyp" => "video/quicktime",
-        _ => {
-            return Err(invalid(
-                "must be a JPEG, PNG, GIF, MP4 or MOV whose contents match its extension",
-            ))
-        }
+        _ => return Err(invalid(
+            "must be a JPEG, PNG, GIF, MP4 or MOV whose file header matches a supported media type",
+        )),
     };
     Ok((path.to_path_buf(), mime_type, size))
 }
@@ -400,14 +408,177 @@ fn write_and_wait(mut child: Child, script: &str, timeout: Duration) -> Result<(
     }
 }
 
-/// Messages.app imports an attachment after the send returns, so the file is
-/// copied to a private folder that outlives the call. Copies older than a day
-/// are removed on the next send.
-fn stage(path: &Path) -> Result<PathBuf, std::io::Error> {
-    let root = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("Pictures"))
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachmentImport {
+    None,
+    Pending,
+    Imported,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutgoingRow {
+    row_id: i64,
+    attachment: AttachmentImport,
+    error: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegState {
+    NotRequested,
+    Confirmed,
+    Failed,
+    Unknown,
+}
+
+impl LegState {
+    fn as_status(self) -> &'static str {
+        match self {
+            Self::NotRequested => "not_requested",
+            Self::Confirmed => "sent",
+            Self::Failed => "not_sent",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LegOutcomes {
+    text: LegState,
+    attachment: LegState,
+}
+
+fn leg_outcomes(rows: &[OutgoingRow], expect_text: bool, expect_attachment: bool) -> LegOutcomes {
+    let text = if !expect_text {
+        LegState::NotRequested
+    } else if rows
+        .iter()
+        .any(|row| row.attachment == AttachmentImport::None && row.error == 0)
+    {
+        LegState::Confirmed
+    } else if rows
+        .iter()
+        .any(|row| row.attachment == AttachmentImport::None && row.error != 0)
+    {
+        LegState::Failed
+    } else {
+        LegState::Unknown
+    };
+    let attachment = if !expect_attachment {
+        LegState::NotRequested
+    } else if rows
+        .iter()
+        .any(|row| row.attachment == AttachmentImport::Imported && row.error == 0)
+    {
+        LegState::Confirmed
+    } else if rows
+        .iter()
+        .any(|row| row.attachment == AttachmentImport::Failed)
+    {
+        LegState::Failed
+    } else {
+        LegState::Unknown
+    };
+    LegOutcomes { text, attachment }
+}
+
+fn mark_unconfirmed(receipt: &mut SendReceipt, partial: bool) {
+    receipt.success = false;
+    receipt.delivery_status = "unconfirmed";
+    receipt.status = if partial {
+        "partial_failure"
+    } else {
+        "unconfirmed"
+    };
+    receipt.error = Some(format!(
+        "Messages accepted the send, but delivery was not confirmed within {}s. Check Messages before sending again.",
+        CONFIRM_TIMEOUT.as_secs()
+    ));
+}
+
+fn finalize_receipt(
+    receipt: &mut SendReceipt,
+    rows: &[OutgoingRow],
+    expect_text: bool,
+    expect_attachment: bool,
+) {
+    receipt.message_row_ids = rows.iter().map(|row| row.row_id).collect();
+    let outcomes = leg_outcomes(rows, expect_text, expect_attachment);
+    receipt.text_status = outcomes.text.as_status();
+    receipt.attachment_status = outcomes.attachment.as_status();
+
+    let legs = [outcomes.text, outcomes.attachment];
+    let any_confirmed = legs.contains(&LegState::Confirmed);
+    let any_failed = legs.contains(&LegState::Failed);
+    let any_unknown = legs.contains(&LegState::Unknown);
+
+    if any_confirmed && !any_failed && !any_unknown {
+        receipt.success = true;
+        receipt.status = "sent";
+        receipt.delivery_status = "confirmed";
+    } else if !any_failed {
+        mark_unconfirmed(receipt, any_confirmed);
+    } else {
+        receipt.success = false;
+        receipt.delivery_status = "unconfirmed";
+        receipt.status = if any_confirmed {
+            "partial_failure"
+        } else if any_unknown {
+            "unconfirmed"
+        } else {
+            "not_sent"
+        };
+        receipt.error = Some(if outcomes.attachment == LegState::Failed {
+            "Messages failed to attach the file. Check Messages and try sending it again.".into()
+        } else {
+            "Messages failed to send the message. Check Messages and try again.".into()
+        });
+    }
+}
+
+fn importable_file_name(path: &Path, mime_type: &str) -> PathBuf {
+    let file_name = PathBuf::from(path.file_name().unwrap_or_default());
+    let ext = file_name
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match (mime_type, ext.as_str()) {
+        ("image/jpeg", "png") => file_name.with_extension("jpg"),
+        ("image/png", "jpg" | "jpeg") => file_name.with_extension("png"),
+        _ => file_name,
+    }
+}
+
+/// Messages.app imports an attachment asynchronously after `osascript` returns,
+/// and its App Sandbox blocks `/tmp` and `/var/folders/.../T/`. Copy the file
+/// into a private folder under `~/Library/Messages/.proxy-staging` (natively
+/// entitled in `Messages.app` and outside `Attachments/` so Messages copies it
+/// into its own UUID store). Staged folders older than `STAGING_RETENTION` are
+/// swept on subsequent sends, so a folder may remain on disk past 24h if no
+/// later send runs.
+fn stage(path: &Path, mime_type: &str) -> Result<PathBuf, std::io::Error> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "HOME is unset; cannot stage attachment in ~/Library/Messages/.proxy-staging",
+        )
+    })?;
+    let root = home.join("Library").join("Messages").join(".proxy-staging");
+    std::fs::create_dir_all(&root).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "Proxy needs Full Disk Access to stage attachments in {}: {error}",
+                root.display()
+            ),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+    }
     if let Ok(entries) = std::fs::read_dir(&root) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -433,8 +604,11 @@ fn stage(path: &Path) -> Result<PathBuf, std::io::Error> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
     }
-    let file = directory.join(path.file_name().unwrap_or_default());
-    std::fs::copy(path, &file)?;
+    let file = directory.join(importable_file_name(path, mime_type));
+    if let Err(error) = std::fs::copy(path, &file) {
+        let _ = std::fs::remove_dir_all(&directory);
+        return Err(error);
+    }
     Ok(file)
 }
 
@@ -446,50 +620,98 @@ fn latest_message_row_id(conn: &Connection) -> Result<i64, MessagesError> {
     )
 }
 
-/// Reads chat.db until the outgoing rows for this send appear in the target
-/// chat, or the confirmation window closes.
+/// Reads chat.db until the outgoing rows for this send (including a real
+/// attachment row when an attachment was sent) appear in the target chat, a
+/// send error is recorded, or the confirmation window closes.
 fn confirm(
     conn: &Connection,
     target: &Target,
     baseline: i64,
-    expected: usize,
-) -> Result<Vec<i64>, MessagesError> {
+    expect_text: bool,
+    expect_attachment: bool,
+) -> Result<Vec<OutgoingRow>, MessagesError> {
     let deadline = Instant::now() + CONFIRM_TIMEOUT;
     loop {
-        let rows = outgoing_rows_since(conn, target, baseline)?;
-        if rows.len() >= expected || Instant::now() >= deadline {
+        let rows = outgoing_row_details_since(conn, target, baseline)?;
+        let outcomes = leg_outcomes(&rows, expect_text, expect_attachment);
+        if (outcomes.text != LegState::Unknown && outcomes.attachment != LegState::Unknown)
+            || Instant::now() >= deadline
+        {
             return Ok(rows);
         }
         std::thread::sleep(POLL_INTERVAL);
     }
 }
 
-pub fn outgoing_rows_since(
+macro_rules! attachment_import_case {
+    () => {
+        "CASE
+            WHEN COALESCE(m.cache_has_attachments, 0) = 0 THEN 0
+            WHEN COALESCE(m.error, 0) != 0 OR EXISTS (
+                SELECT 1 FROM message_attachment_join maj
+                JOIN attachment a ON a.ROWID = maj.attachment_id
+                WHERE maj.message_id = m.ROWID AND COALESCE(a.transfer_state, 0) = 6
+            ) THEN 3
+            WHEN EXISTS (
+                SELECT 1 FROM message_attachment_join maj
+                JOIN attachment a ON a.ROWID = maj.attachment_id
+                WHERE maj.message_id = m.ROWID
+                  AND COALESCE(a.transfer_state, 0) != 6
+                  AND a.filename LIKE '%/Library/Messages/Attachments/%'
+            ) THEN 2
+            ELSE 1
+        END"
+    };
+}
+
+fn outgoing_row_details_since(
     conn: &Connection,
     target: &Target,
     baseline: i64,
-) -> Result<Vec<i64>, MessagesError> {
+) -> Result<Vec<OutgoingRow>, MessagesError> {
     let (sql, value) = match target {
         Target::Chat { row_id, .. } => (
-            "SELECT m.ROWID FROM message m
-             JOIN chat_message_join j ON j.message_id = m.ROWID
-             WHERE m.is_from_me = 1 AND m.ROWID > ?1 AND j.chat_id = ?2
-             ORDER BY m.ROWID",
+            concat!(
+                "SELECT m.ROWID, ",
+                attachment_import_case!(),
+                ", COALESCE(m.error, 0)
+                 FROM message m
+                 JOIN chat_message_join j ON j.message_id = m.ROWID
+                 WHERE m.is_from_me = 1 AND m.ROWID > ?1 AND j.chat_id = ?2
+                 ORDER BY m.ROWID"
+            ),
             rusqlite::types::Value::Integer(*row_id),
         ),
         Target::Participant(handle) => (
-            "SELECT m.ROWID FROM message m
-             JOIN chat_message_join j ON j.message_id = m.ROWID
-             JOIN chat_handle_join chj ON chj.chat_id = j.chat_id
-             JOIN handle h ON h.ROWID = chj.handle_id
-             WHERE m.is_from_me = 1 AND m.ROWID > ?1 AND LOWER(h.id) = LOWER(?2)
-             ORDER BY m.ROWID",
+            concat!(
+                "SELECT DISTINCT m.ROWID, ",
+                attachment_import_case!(),
+                ", COALESCE(m.error, 0)
+                 FROM message m
+                 JOIN chat_message_join j ON j.message_id = m.ROWID
+                 JOIN chat_handle_join chj ON chj.chat_id = j.chat_id
+                 JOIN handle h ON h.ROWID = chj.handle_id
+                 WHERE m.is_from_me = 1 AND m.ROWID > ?1 AND LOWER(h.id) = LOWER(?2)
+                 ORDER BY m.ROWID"
+            ),
             rusqlite::types::Value::Text(handle.clone()),
         ),
     };
     let mut statement = conn.prepare(sql)?;
     let rows = statement
-        .query_map(params![baseline, value], |row| row.get::<_, i64>(0))?
+        .query_map(params![baseline, value], |row| {
+            let attachment = match row.get::<_, i64>(1)? {
+                0 => AttachmentImport::None,
+                1 => AttachmentImport::Pending,
+                2 => AttachmentImport::Imported,
+                _ => AttachmentImport::Failed,
+            };
+            Ok(OutgoingRow {
+                row_id: row.get::<_, i64>(0)?,
+                attachment,
+                error: row.get::<_, i64>(2)?,
+            })
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -505,8 +727,10 @@ mod tests {
             CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT, room_name TEXT, display_name TEXT, service_name TEXT);
             CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, service TEXT);
             CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
-            CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, date INTEGER, text TEXT, is_from_me INTEGER, handle_id INTEGER);
+            CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, date INTEGER, text TEXT, is_from_me INTEGER, handle_id INTEGER, cache_has_attachments INTEGER DEFAULT 0, error INTEGER DEFAULT 0);
             CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+            CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, filename TEXT, mime_type TEXT, total_bytes INTEGER, transfer_state INTEGER DEFAULT 0);
+            CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
             INSERT INTO chat VALUES (2, 'any;+;chat85437876530692212', 'chat85437876530692212', 'chat85437876530692212', 'Proxy HV', 'iMessage');
             INSERT INTO chat VALUES (3, 'any;-;+13025353508', '+13025353508', NULL, NULL, 'iMessage');
             INSERT INTO handle VALUES (1, '+13025353508', 'iMessage');
@@ -567,12 +791,12 @@ mod tests {
     fn confirmation_sees_only_outgoing_rows_in_the_target_chat_after_the_baseline() {
         let conn = fixture();
         conn.execute_batch(
-            "INSERT INTO message VALUES (10, 'old', 0, 'before', 1, NULL);
+            "INSERT INTO message (ROWID, guid, date, text, is_from_me, handle_id) VALUES (10, 'old', 0, 'before', 1, NULL);
              INSERT INTO chat_message_join VALUES (2, 10);
-             INSERT INTO message VALUES (11, 'theirs', 0, 'inbound', 0, 1);
+             INSERT INTO message (ROWID, guid, date, text, is_from_me, handle_id) VALUES (11, 'theirs', 0, 'inbound', 0, 1);
              INSERT INTO chat_message_join VALUES (2, 11);
-             INSERT INTO message VALUES (12, 'ghost', 0, '', 1, NULL);
-             INSERT INTO message VALUES (13, 'mine', 0, 'sent', 1, NULL);
+             INSERT INTO message (ROWID, guid, date, text, is_from_me, handle_id) VALUES (12, 'ghost', 0, '', 1, NULL);
+             INSERT INTO message (ROWID, guid, date, text, is_from_me, handle_id) VALUES (13, 'mine', 0, 'sent', 1, NULL);
              INSERT INTO chat_message_join VALUES (2, 13);",
         )
         .unwrap();
@@ -580,9 +804,23 @@ mod tests {
             row_id: 2,
             guid: "any;+;chat85437876530692212".into(),
         };
-        assert_eq!(outgoing_rows_since(&conn, &target, 10).unwrap(), vec![13]);
+        assert_eq!(
+            outgoing_row_details_since(&conn, &target, 10)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.row_id)
+                .collect::<Vec<_>>(),
+            vec![13]
+        );
         let direct = Target::Participant("+13025353508".into());
-        assert_eq!(outgoing_rows_since(&conn, &direct, 10).unwrap(), vec![13]);
+        assert_eq!(
+            outgoing_row_details_since(&conn, &direct, 10)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.row_id)
+                .collect::<Vec<_>>(),
+            vec![13]
+        );
     }
 
     #[test]
