@@ -285,11 +285,9 @@ fn validate_attachment(path: &Path) -> Result<(PathBuf, &'static str, u64), Mess
         "gif" if header.starts_with(b"GIF8") => "image/gif",
         "mp4" if header.len() >= 8 && &header[4..8] == b"ftyp" => "video/mp4",
         "mov" if header.len() >= 8 && &header[4..8] == b"ftyp" => "video/quicktime",
-        _ => {
-            return Err(invalid(
-                "must be a JPEG, PNG, GIF, MP4 or MOV whose file header matches a supported media type",
-            ))
-        }
+        _ => return Err(invalid(
+            "must be a JPEG, PNG, GIF, MP4 or MOV whose file header matches a supported media type",
+        )),
     };
     Ok((path.to_path_buf(), mime_type, size))
 }
