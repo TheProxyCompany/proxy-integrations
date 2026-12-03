@@ -5,7 +5,6 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -20,7 +19,6 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STAGING_PREFIX: &str = "proxy-message-";
 const STAGING_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
-static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 static SEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const TEXT_TO_CHAT: &str = "on run argv
@@ -139,9 +137,8 @@ impl MessagesStore {
             }
             receipt.text_status = "sent";
         }
-        let mut staged_attachment: Option<StagedFile> = None;
         if let Some((path, mime_type, _)) = &request.attachment {
-            let mut staged = match stage(path, mime_type) {
+            let staged = match stage(path, mime_type) {
                 Ok(staged) => staged,
                 Err(error) => {
                     receipt.status = if receipt.text_status == "sent" {
@@ -157,9 +154,7 @@ impl MessagesStore {
                 Target::Chat { .. } => FILE_TO_CHAT,
                 Target::Participant(_) => FILE_TO_PARTICIPANT,
             };
-            if let Err(error) = send_with_messages(script, &staged.file.to_string_lossy(), &target)
-            {
-                staged.keep = true;
+            if let Err(error) = send_with_messages(script, &staged.to_string_lossy(), &target) {
                 receipt.attachment_status = "unknown";
                 receipt.status = if receipt.text_status == "sent" {
                     "partial_failure"
@@ -170,16 +165,19 @@ impl MessagesStore {
                 return Ok(receipt);
             }
             receipt.attachment_status = "sent";
-            staged_attachment = Some(staged);
         }
 
         let expect_text = request.text.is_some();
         let expect_attachment = request.attachment.is_some();
-        let rows = confirm(&conn, &target, baseline, expect_text, expect_attachment)?;
-        finalize_receipt(&mut receipt, &rows, expect_text, expect_attachment);
-        if let Some(staged) = staged_attachment.as_mut() {
-            if receipt.attachment_status == "unknown" {
-                staged.keep = true;
+        match confirm(&conn, &target, baseline, expect_text, expect_attachment) {
+            Ok(rows) => finalize_receipt(&mut receipt, &rows, expect_text, expect_attachment),
+            Err(error) => {
+                receipt.success = false;
+                receipt.status = "unconfirmed";
+                receipt.delivery_status = "unconfirmed";
+                receipt.error = Some(format!(
+                    "Messages accepted the send, but Proxy could not read chat.db to confirm it: {error}. Check Messages before sending again."
+                ));
             }
         }
         Ok(receipt)
@@ -423,11 +421,7 @@ fn finalize_receipt(
     let text_row_ok = rows.iter().any(|row| !row.has_attachment && row.error == 0);
     let text_confirmed = !expect_text || text_row_ok;
 
-    if rows.len() >= expected
-        && attachment_confirmed
-        && text_confirmed
-        && rows.iter().all(|row| row.error == 0)
-    {
+    if rows.len() >= expected && attachment_confirmed && text_confirmed {
         receipt.success = true;
         receipt.status = "sent";
         receipt.delivery_status = "confirmed";
@@ -452,28 +446,32 @@ fn finalize_receipt(
             } else {
                 "unconfirmed"
             };
-            receipt.error = Some(
-                "Messages accepted the send, but delivery was not confirmed within 5s. Check Messages before sending again."
-                    .into(),
-            );
+            receipt.error = Some(format!(
+                "Messages accepted the send, but delivery was not confirmed within {}s. Check Messages before sending again.",
+                CONFIRM_TIMEOUT.as_secs()
+            ));
         }
     } else if rows.len() >= expected {
         receipt.success = false;
         receipt.delivery_status = "unconfirmed";
-        if expect_text {
+        if expect_text && !text_row_ok {
             receipt.text_status = "not_sent";
         }
-        receipt.status = "not_sent";
+        receipt.status = if expect_attachment && attachment_confirmed {
+            "partial_failure"
+        } else {
+            "not_sent"
+        };
         receipt.error =
             Some("Messages failed to send the message. Check Messages and try again.".into());
     } else {
         receipt.success = false;
         receipt.delivery_status = "unconfirmed";
         receipt.status = "unconfirmed";
-        receipt.error = Some(
-            "Messages accepted the send, but delivery was not confirmed within 5s. Check Messages before sending again."
-                .into(),
-        );
+        receipt.error = Some(format!(
+            "Messages accepted the send, but delivery was not confirmed within {}s. Check Messages before sending again.",
+            CONFIRM_TIMEOUT.as_secs()
+        ));
     }
 }
 
@@ -491,27 +489,14 @@ fn staged_file_name(path: &Path, mime_type: &str) -> PathBuf {
     }
 }
 
-struct StagedFile {
-    file: PathBuf,
-    dir: PathBuf,
-    keep: bool,
-}
-
-impl Drop for StagedFile {
-    fn drop(&mut self) {
-        if !self.keep {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-}
-
 /// Messages.app imports an attachment asynchronously after `osascript` returns,
 /// and its App Sandbox blocks `/tmp` and `/var/folders/.../T/`. Copy the file
 /// into a private folder under `~/Library/Messages/.proxy-staging` (natively
 /// entitled in `Messages.app` and outside `Attachments/` so Messages copies it
-/// into its own UUID store). The staged folder is removed on drop once
-/// confirmation completes; a 24h sweep cleans up any unconfirmed leftovers.
-fn stage(path: &Path, mime_type: &str) -> Result<StagedFile, std::io::Error> {
+/// into its own UUID store). Staged folders older than `STAGING_RETENTION` are
+/// swept on subsequent sends, so a folder may remain on disk past 24h if no
+/// later send runs.
+fn stage(path: &Path, mime_type: &str) -> Result<PathBuf, std::io::Error> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -551,11 +536,7 @@ fn stage(path: &Path, mime_type: &str) -> Result<StagedFile, std::io::Error> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let directory = root.join(format!(
-        "{STAGING_PREFIX}{}-{stamp}-{seq}",
-        std::process::id()
-    ));
+    let directory = root.join(format!("{STAGING_PREFIX}{}-{stamp}", std::process::id()));
     std::fs::create_dir(&directory)?;
     #[cfg(unix)]
     {
@@ -567,11 +548,7 @@ fn stage(path: &Path, mime_type: &str) -> Result<StagedFile, std::io::Error> {
         let _ = std::fs::remove_dir_all(&directory);
         return Err(error);
     }
-    Ok(StagedFile {
-        file,
-        dir: directory,
-        keep: false,
-    })
+    Ok(file)
 }
 
 fn latest_message_row_id(conn: &Connection) -> Result<i64, MessagesError> {
@@ -600,11 +577,13 @@ fn confirm(
             !expect_attachment || rows.iter().any(|row| row.has_attachment && row.error == 0);
         let text_ready =
             !expect_text || rows.iter().any(|row| !row.has_attachment && row.error == 0);
-        let confirmed = rows.len() >= expected
-            && attachment_ready
-            && text_ready
-            && rows.iter().all(|row| row.error == 0);
-        let failed = rows.len() >= expected && rows.iter().any(|row| row.error != 0);
+        let confirmed = rows.len() >= expected && attachment_ready && text_ready;
+        let failed = (expect_text
+            && !text_ready
+            && rows.iter().any(|row| !row.has_attachment && row.error != 0))
+            || (expect_attachment
+                && !attachment_ready
+                && rows.iter().any(|row| row.has_attachment && row.error != 0));
         if confirmed || failed || Instant::now() >= deadline {
             return Ok(rows);
         }
