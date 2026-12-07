@@ -1,0 +1,744 @@
+//! Low-level SkyLight, `CGVirtualDisplay`, and Dock/AX primitives for `SpaceManager`.
+
+use core_foundation::{
+    array::CFArray,
+    base::{CFRelease, TCFType},
+    boolean::CFBoolean,
+    dictionary::CFDictionary,
+    string::CFString,
+};
+use core_graphics::{
+    display::{
+        CGDisplay, CGDisplayCopyAllDisplayModes, CGDisplayModeGetHeight,
+        CGDisplayModeGetPixelWidth, CGDisplayModeGetWidth, CGDisplaySetDisplayMode,
+    },
+    event::{CGEvent, CGEventFlags, CGEventTapLocation},
+    event_source::{CGEventSource, CGEventSourceStateID},
+};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use super::types::resolve_target_window;
+use super::{CreateSpaceOptions, CreatedSpaceInfo, SpaceError, SpaceManager};
+
+pub(super) type CopyManagedDisplaySpacesFn = unsafe extern "C" fn(u32) -> *const c_void;
+pub(super) type MoveWindowsToManagedSpaceFn = unsafe extern "C" fn(u32, *const c_void, u64);
+pub(super) type AddWindowsToSpacesFn = unsafe extern "C" fn(u32, *const c_void, *const c_void);
+pub(super) type RemoveWindowsFromSpacesFn = unsafe extern "C" fn(u32, *const c_void, *const c_void);
+pub(super) type ManagedDisplaySetCurrentSpaceFn =
+    unsafe extern "C" fn(u32, *const c_void, u64) -> i32;
+pub(super) type ShowHideSpacesFn = unsafe extern "C" fn(u32, *const c_void) -> i32;
+pub(super) type SpaceDestroyFn = unsafe extern "C" fn(u32, u64) -> i32;
+type CoreDockSendNotificationFn = unsafe extern "C" fn(*const c_void, *mut c_void) -> i32;
+
+pub(super) unsafe fn sym_fn<T: Copy>(primary: &[u8], alt: Option<&[u8]>) -> Option<T> {
+    let ptr = crate::input::skylight::find_sym(primary)
+        .or_else(|| alt.and_then(crate::input::skylight::find_sym))?;
+    Some(std::mem::transmute_copy::<*mut c_void, T>(&ptr))
+}
+
+pub(super) fn copy_managed_spaces_fn() -> Option<CopyManagedDisplaySpacesFn> {
+    static SYM: OnceLock<Option<CopyManagedDisplaySpacesFn>> = OnceLock::new();
+    *SYM.get_or_init(|| unsafe {
+        sym_fn(
+            b"SLSCopyManagedDisplaySpaces\0",
+            Some(b"CGSCopyManagedDisplaySpaces\0"),
+        )
+    })
+}
+
+pub(super) fn move_windows_fn() -> Option<MoveWindowsToManagedSpaceFn> {
+    static SYM: OnceLock<Option<MoveWindowsToManagedSpaceFn>> = OnceLock::new();
+    *SYM.get_or_init(|| unsafe {
+        sym_fn(
+            b"SLSMoveWindowsToManagedSpace\0",
+            Some(b"CGSMoveWindowsToManagedSpace\0"),
+        )
+    })
+}
+
+pub(super) fn set_current_space_fn() -> Option<ManagedDisplaySetCurrentSpaceFn> {
+    static SYM: OnceLock<Option<ManagedDisplaySetCurrentSpaceFn>> = OnceLock::new();
+    *SYM.get_or_init(|| unsafe {
+        sym_fn(
+            b"SLSManagedDisplaySetCurrentSpace\0",
+            Some(b"CGSManagedDisplaySetCurrentSpace\0"),
+        )
+    })
+}
+
+pub(super) struct VirtualDisplayEntry {
+    pub obj_ptr: usize,
+    pub cg_display_id: u32,
+    pub bounds: [f64; 4],
+    pub label: Option<String>,
+    pub owner_session: Option<String>,
+    pub owner_pid: Option<i32>,
+    pub last_active_at: Instant,
+}
+
+impl Drop for VirtualDisplayEntry {
+    fn drop(&mut self) {
+        if self.obj_ptr != 0 {
+            unsafe { CFRelease(self.obj_ptr as *const c_void) };
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SpaceRegistry {
+    pub virtual_spaces: HashMap<u64, VirtualDisplayEntry>,
+    pub session_spaces: HashMap<String, u64>,
+}
+
+pub(super) fn registry() -> &'static Mutex<SpaceRegistry> {
+    static REG: OnceLock<Mutex<SpaceRegistry>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(SpaceRegistry::default()))
+}
+
+pub(super) fn virtual_display_lifecycle_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub(super) fn strip_runtime_session_prefix(session_key: &str) -> &str {
+    let trimmed = session_key.trim();
+    let Some(rest) = trimmed.strip_prefix("__cua_runtime_") else {
+        return trimmed;
+    };
+    let Some((scope, public)) = rest.split_once(':') else {
+        return trimmed;
+    };
+    if scope.len() == 32 && scope.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        public.trim()
+    } else {
+        trimmed
+    }
+}
+
+pub(super) fn session_keys_match(lhs: &str, rhs: &str) -> bool {
+    let a = strip_runtime_session_prefix(lhs);
+    let b = strip_runtime_session_prefix(rhs);
+    !a.is_empty() && a == b
+}
+
+pub(super) fn extract_owner_pid(session_key: Option<&str>) -> Option<i32> {
+    let raw = strip_runtime_session_prefix(session_key?);
+    let (_, after) = raw.split_once("proxy-harness-")?;
+    let digits: String = after.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    let pid = digits.parse::<i32>().ok()?;
+    (pid > 0 && pid != std::process::id() as i32).then_some(pid)
+}
+
+pub(super) fn is_pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+pub(super) fn create_virtual_display_space(
+    opts: &CreateSpaceOptions,
+) -> Result<CreatedSpaceInfo, SpaceError> {
+    static NEXT_SERIAL: AtomicU32 = AtomicU32::new(5000);
+    let _lifecycle_guard = virtual_display_lifecycle_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let width = opts.width.clamp(800, 3840);
+    let height = opts.height.clamp(600, 2160);
+    let requested_session = opts
+        .session_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Hard cap of 1 active virtual display across the process. Reuse in place
+    // only when the single live virtual display belongs to the same active
+    // session and matches the requested geometry; otherwise tear down every
+    // existing virtual display (evacuating windows to the primary desktop)
+    // before allocating a new CGVirtualDisplay.
+    let initial_snap = SpaceManager::list_spaces(None);
+    let existing_sids: Vec<u64> = {
+        let mut reg = registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reg.virtual_spaces.len() == 1 {
+            if let Some((&sid, entry)) = reg.virtual_spaces.iter_mut().next() {
+                let same_owner = match (requested_session, entry.owner_session.as_deref()) {
+                    (Some(req_sk), Some(owner_sk)) => session_keys_match(req_sk, owner_sk),
+                    _ => false,
+                };
+                let owner_alive = entry.owner_pid.is_none_or(is_pid_alive);
+                let dims_match = (entry.bounds[2].round() as u32 == width)
+                    && (entry.bounds[3].round() as u32 == height);
+                let live_display = initial_snap
+                    .displays
+                    .iter()
+                    .find(|d| d.spaces.iter().any(|s| s.space_id == sid))
+                    .map(|d| d.display_id.clone());
+                if same_owner && owner_alive && dims_match {
+                    if let Some(display_id) = live_display {
+                        if opts.label.is_some() {
+                            entry.label = opts.label.clone();
+                        }
+                        entry.last_active_at = Instant::now();
+                        return Ok(CreatedSpaceInfo {
+                            space_id: sid,
+                            display_id,
+                            mode: "virtual_display".to_owned(),
+                            virtual_display_id: Some(entry.cg_display_id),
+                            bounds: Some(entry.bounds),
+                            label: entry.label.clone(),
+                            moved_window_id: None,
+                            active_space_id: initial_snap.active_space_id,
+                        });
+                    }
+                }
+            }
+        }
+        reg.virtual_spaces.keys().copied().collect()
+    };
+
+    let before = if existing_sids.is_empty() {
+        initial_snap
+    } else {
+        for sid in existing_sids {
+            let _ = SpaceManager::destroy_space(sid);
+            let mut reg = registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.session_spaces.retain(|_, bound_sid| *bound_sid != sid);
+            reg.virtual_spaces.remove(&sid);
+        }
+        SpaceManager::list_spaces(None)
+    };
+    let known: std::collections::HashSet<String> = before
+        .displays
+        .iter()
+        .map(|d| d.display_id.clone())
+        .collect();
+    let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
+    let title = opts
+        .label
+        .as_deref()
+        .map(|l| format!("Proxy Space: {l}"))
+        .unwrap_or_else(|| format!("Proxy Space #{serial}"));
+
+    let (obj_ptr, cg_display_id) = unsafe {
+        let (Some(desc_cls), Some(mode_cls), Some(set_cls), Some(disp_cls), Some(arr_cls)) = (
+            objc2::runtime::AnyClass::get("CGVirtualDisplayDescriptor"),
+            objc2::runtime::AnyClass::get("CGVirtualDisplayMode"),
+            objc2::runtime::AnyClass::get("CGVirtualDisplaySettings"),
+            objc2::runtime::AnyClass::get("CGVirtualDisplay"),
+            objc2::runtime::AnyClass::get("NSArray"),
+        ) else {
+            return Err(SpaceError::Unavailable);
+        };
+        let ns_name = objc2_foundation::NSString::from_str(&title);
+        let desc: *mut objc2::runtime::AnyObject = objc2::msg_send![desc_cls, alloc];
+        let desc: *mut objc2::runtime::AnyObject = objc2::msg_send![desc, init];
+        let _: () = objc2::msg_send![desc, setName: &*ns_name];
+        let _: () = objc2::msg_send![desc, setMaxPixelsWide: width.saturating_mul(2)];
+        let _: () = objc2::msg_send![desc, setMaxPixelsHigh: height.saturating_mul(2)];
+        let _: () = objc2::msg_send![
+            desc,
+            setSizeInMillimeters: objc2_foundation::NSSize::new(600.0, 340.0)
+        ];
+        let _: () = objc2::msg_send![desc, setVendorID: 0x5052u32];
+        let _: () = objc2::msg_send![desc, setProductID: 0x5058u32];
+        let _: () = objc2::msg_send![desc, setSerialNum: serial];
+
+        let vdisp: *mut objc2::runtime::AnyObject = objc2::msg_send![disp_cls, alloc];
+        let vdisp: *mut objc2::runtime::AnyObject =
+            objc2::msg_send![vdisp, initWithDescriptor: desc];
+        let mode_2x: *mut objc2::runtime::AnyObject = objc2::msg_send![mode_cls, alloc];
+        let mode_2x: *mut objc2::runtime::AnyObject = objc2::msg_send![
+            mode_2x,
+            initWithWidth: width.saturating_mul(2)
+            height: height.saturating_mul(2)
+            refreshRate: 60.0f64
+        ];
+        let mode_1x: *mut objc2::runtime::AnyObject = objc2::msg_send![mode_cls, alloc];
+        let mode_1x: *mut objc2::runtime::AnyObject = objc2::msg_send![
+            mode_1x,
+            initWithWidth: width
+            height: height
+            refreshRate: 60.0f64
+        ];
+        let raw_modes = [
+            mode_1x as *const objc2::runtime::AnyObject,
+            mode_2x as *const objc2::runtime::AnyObject,
+        ];
+        let modes: *mut objc2::runtime::AnyObject = objc2::msg_send![
+            arr_cls,
+            arrayWithObjects: raw_modes.as_ptr()
+            count: 2usize
+        ];
+        let settings: *mut objc2::runtime::AnyObject = objc2::msg_send![set_cls, alloc];
+        let settings: *mut objc2::runtime::AnyObject = objc2::msg_send![settings, init];
+        let _: () = objc2::msg_send![settings, setHiDPI: 1u32];
+        let _: () = objc2::msg_send![settings, setModes: modes];
+        let applied: bool = if !vdisp.is_null() {
+            objc2::msg_send![vdisp, applySettings: settings]
+        } else {
+            false
+        };
+        let did: u32 = if !vdisp.is_null() {
+            objc2::msg_send![vdisp, displayID]
+        } else {
+            0
+        };
+        CFRelease(settings as *const c_void);
+        CFRelease(mode_2x as *const c_void);
+        CFRelease(mode_1x as *const c_void);
+        CFRelease(desc as *const c_void);
+        if vdisp.is_null() || !applied || did == 0 {
+            if !vdisp.is_null() {
+                CFRelease(vdisp as *const c_void);
+            }
+            return Err(SpaceError::OperationFailed(
+                "CGVirtualDisplay failed to attach a managed Space.".to_owned(),
+            ));
+        }
+        (vdisp as usize, did)
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+        let snap = SpaceManager::list_spaces(None);
+        if let Some(d) = snap
+            .displays
+            .iter()
+            .find(|d| !known.contains(&d.display_id))
+        {
+            if let Some(sid) = d
+                .current_space_id
+                .or_else(|| d.spaces.first().map(|s| s.space_id))
+            {
+                let dup_key = CFString::new("kCGDisplayShowDuplicateLowResolutionModes");
+                let mode_opts = CFDictionary::from_CFType_pairs(&[(
+                    dup_key.as_CFType(),
+                    CFBoolean::true_value().as_CFType(),
+                )]);
+                // Read the modes through raw CoreFoundation. The crate's
+                // `all_display_modes` wraps each array element without
+                // retaining it and releases it on drop, which over-releases
+                // every mode and crashes WindowServer bookkeeping when the
+                // display is later removed.
+                unsafe {
+                    let modes_ref = CGDisplayCopyAllDisplayModes(
+                        cg_display_id,
+                        mode_opts.as_concrete_TypeRef(),
+                    );
+                    if !modes_ref.is_null() {
+                        let modes = CFArray::<*const c_void>::wrap_under_create_rule(modes_ref);
+                        let hidpi_mode = modes
+                            .iter()
+                            .map(|mode| *mode as *mut core_graphics::sys::CGDisplayMode)
+                            .find(|&mode| {
+                                CGDisplayModeGetWidth(mode) as u64 == u64::from(width)
+                                    && CGDisplayModeGetHeight(mode) as u64 == u64::from(height)
+                                    && CGDisplayModeGetPixelWidth(mode) as u64
+                                        == u64::from(width.saturating_mul(2))
+                            });
+                        if let Some(mode) = hidpi_mode {
+                            let _ = CGDisplaySetDisplayMode(cg_display_id, mode, std::ptr::null());
+                        }
+                    }
+                }
+                let rect = CGDisplay::new(cg_display_id).bounds();
+                let bounds = [
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height,
+                ];
+                let owner_pid = extract_owner_pid(opts.session_key.as_deref());
+                registry()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .virtual_spaces
+                    .insert(
+                        sid,
+                        VirtualDisplayEntry {
+                            obj_ptr,
+                            cg_display_id,
+                            bounds,
+                            label: opts.label.clone(),
+                            owner_session: opts.session_key.clone(),
+                            owner_pid,
+                            last_active_at: Instant::now(),
+                        },
+                    );
+                return Ok(CreatedSpaceInfo {
+                    space_id: sid,
+                    display_id: d.display_id.clone(),
+                    mode: "virtual_display".to_owned(),
+                    virtual_display_id: Some(cg_display_id),
+                    bounds: Some(bounds),
+                    label: opts.label.clone(),
+                    moved_window_id: None,
+                    active_space_id: snap.active_space_id,
+                });
+            }
+        }
+    }
+    unsafe { CFRelease(obj_ptr as *const c_void) };
+    Err(SpaceError::OperationFailed(
+        "Timed out waiting for WindowServer to register the new virtual display Space.".to_owned(),
+    ))
+}
+
+pub(super) fn create_fullscreen_window_space(
+    opts: &CreateSpaceOptions,
+) -> Result<CreatedSpaceInfo, SpaceError> {
+    let win = resolve_target_window(opts.window_id, opts.pid, opts.app_name.as_deref())?;
+    let before_ids: std::collections::HashSet<u64> = SpaceManager::list_spaces(None)
+        .displays
+        .into_iter()
+        .flat_map(|d| d.spaces.into_iter().map(|s| s.space_id))
+        .collect();
+    if !set_ax_window_fullscreen(win.pid, win.window_id, true) {
+        return Err(SpaceError::OperationFailed(format!(
+            "Window {} ({}) rejected AXFullScreen=true.",
+            win.window_id, win.app_name
+        )));
+    }
+    let deadline = Instant::now() + Duration::from_millis(1600);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        let snap = SpaceManager::list_spaces(None);
+        for d in &snap.displays {
+            if let Some(s) = d.spaces.iter().find(|s| {
+                !before_ids.contains(&s.space_id) || s.fullscreen_window_id == Some(win.window_id)
+            }) {
+                return Ok(CreatedSpaceInfo {
+                    space_id: s.space_id,
+                    display_id: d.display_id.clone(),
+                    mode: "fullscreen_window".to_owned(),
+                    virtual_display_id: None,
+                    bounds: None,
+                    label: opts.label.clone(),
+                    moved_window_id: Some(win.window_id),
+                    active_space_id: snap.active_space_id,
+                });
+            }
+        }
+    }
+    Err(SpaceError::OperationFailed(
+        "Window did not enter a dedicated FullScreen Space within 1.6s.".to_owned(),
+    ))
+}
+
+pub(super) fn create_mission_control_desktop_space(
+    opts: &CreateSpaceOptions,
+) -> Result<CreatedSpaceInfo, SpaceError> {
+    let before: std::collections::HashSet<u64> = SpaceManager::list_spaces(None)
+        .displays
+        .into_iter()
+        .flat_map(|d| d.spaces.into_iter().map(|s| s.space_id))
+        .collect();
+    let path = b"/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices\0";
+    unsafe {
+        libc::dlopen(
+            path.as_ptr() as *const i8,
+            libc::RTLD_LAZY | libc::RTLD_GLOBAL,
+        );
+    }
+    let Some(dock_notify) =
+        (unsafe { sym_fn::<CoreDockSendNotificationFn>(b"CoreDockSendNotification\0", None) })
+    else {
+        return Err(SpaceError::Unavailable);
+    };
+    let expose = CFString::new("com.apple.expose.awake");
+    unsafe {
+        let _ = dock_notify(
+            expose.as_concrete_TypeRef() as *const c_void,
+            std::ptr::null_mut(),
+        );
+    }
+    std::thread::sleep(Duration::from_millis(450));
+    let pressed = press_dock_add_desktop_button();
+    std::thread::sleep(Duration::from_millis(250));
+    unsafe {
+        let _ = dock_notify(
+            expose.as_concrete_TypeRef() as *const c_void,
+            std::ptr::null_mut(),
+        );
+    }
+    std::thread::sleep(Duration::from_millis(350));
+    if pressed {
+        let snap = SpaceManager::list_spaces(None);
+        for d in &snap.displays {
+            if let Some(s) = d.spaces.iter().find(|s| !before.contains(&s.space_id)) {
+                return Ok(CreatedSpaceInfo {
+                    space_id: s.space_id,
+                    display_id: d.display_id.clone(),
+                    mode: "mission_control_desktop".to_owned(),
+                    virtual_display_id: None,
+                    bounds: None,
+                    label: opts.label.clone(),
+                    moved_window_id: None,
+                    active_space_id: snap.active_space_id,
+                });
+            }
+        }
+    }
+    Err(SpaceError::OperationFailed(
+        "Dock Mission Control add-desktop control was not reachable; use mode=\"virtual_display\" (default) for instant silent SIP-safe Space creation.".to_owned(),
+    ))
+}
+
+fn with_ax_window<T>(
+    pid: i32,
+    wid: u32,
+    f: impl FnOnce(crate::ax::bindings::AXUIElementRef) -> T,
+) -> Option<T> {
+    use crate::ax::bindings::{
+        ax_get_window_id, copy_ax_windows_including, AXUIElementCreateApplication,
+        AXUIElementSetMessagingTimeout,
+    };
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return None;
+        }
+        let _ = AXUIElementSetMessagingTimeout(app, 2.0);
+        let mut f = Some(f);
+        let mut out = None;
+        for w in copy_ax_windows_including(app, pid, wid) {
+            if out.is_none() && ax_get_window_id(w) == Some(wid) {
+                let _ = AXUIElementSetMessagingTimeout(w, 2.0);
+                if let Some(cb) = f.take() {
+                    out = Some(cb(w));
+                }
+            }
+            CFRelease(w as _);
+        }
+        CFRelease(app as _);
+        out
+    }
+}
+
+pub(super) fn set_ax_window_frame(
+    pid: i32,
+    wid: u32,
+    x: f64,
+    y: f64,
+    size: Option<(f64, f64)>,
+) -> bool {
+    use crate::ax::bindings::{copy_string_attr, set_point_attr, set_size_attr};
+    with_ax_window(pid, wid, |w| unsafe {
+        let pos_ok = set_point_attr(w, "AXPosition", x, y) == 0;
+        // Only a standard document window is resized. Dialogs, panels
+        // and utility windows keep the size their app gave them.
+        let standard = copy_string_attr(w, "AXSubrole").as_deref() == Some("AXStandardWindow");
+        if let (Some((width, height)), true) = (size, standard) {
+            let _ = set_size_attr(w, "AXSize", width, height);
+            let _ = set_point_attr(w, "AXPosition", x, y);
+        }
+        pos_ok
+    })
+    .unwrap_or(false)
+}
+
+pub(super) fn set_ax_window_position(pid: i32, wid: u32, x: f64, y: f64) -> bool {
+    set_ax_window_frame(pid, wid, x, y, None)
+}
+
+pub(super) fn set_ax_window_size(pid: i32, wid: u32, w: f64, h: f64) -> bool {
+    use crate::ax::bindings::{kAXValueCGSizeType, AXUIElementSetAttributeValue, AXValueCreate};
+    with_ax_window(pid, wid, |win| unsafe {
+        let mut sz = core_graphics::geometry::CGSize::new(w, h);
+        let val = AXValueCreate(kAXValueCGSizeType, &mut sz as *mut _ as *const c_void);
+        if val.is_null() {
+            return false;
+        }
+        let attr = CFString::new("AXSize");
+        let ok = AXUIElementSetAttributeValue(win, attr.as_concrete_TypeRef(), val as _) == 0;
+        CFRelease(val as _);
+        ok
+    })
+    .unwrap_or(false)
+}
+
+pub(super) fn get_ax_window_fullscreen(pid: i32, wid: u32) -> Option<bool> {
+    use crate::ax::bindings::AXUIElementCopyAttributeValue;
+    with_ax_window(pid, wid, |win| unsafe {
+        let attr = CFString::new("AXFullScreen");
+        let mut val: core_foundation::base::CFTypeRef = std::ptr::null();
+        if AXUIElementCopyAttributeValue(win, attr.as_concrete_TypeRef(), &mut val) == 0
+            && !val.is_null()
+        {
+            let res = val == CFBoolean::true_value().as_CFTypeRef();
+            CFRelease(val);
+            Some(res)
+        } else {
+            None
+        }
+    })
+    .flatten()
+}
+
+pub(super) fn set_ax_window_fullscreen(pid: i32, wid: u32, fullscreen: bool) -> bool {
+    use crate::ax::bindings::AXUIElementSetAttributeValue;
+    with_ax_window(pid, wid, |w| unsafe {
+        let attr = CFString::new("AXFullScreen");
+        let flag = if fullscreen {
+            CFBoolean::true_value()
+        } else {
+            CFBoolean::false_value()
+        };
+        AXUIElementSetAttributeValue(w, attr.as_concrete_TypeRef(), flag.as_CFTypeRef()) == 0
+    })
+    .unwrap_or(false)
+}
+
+pub(super) fn exit_fullscreen_and_wait(
+    cid: u32,
+    pid: i32,
+    wid: u32,
+    orig_active_space: Option<u64>,
+    orig_display_id: Option<&str>,
+    fullscreen_space_ids: &[u64],
+) -> Result<Vec<u64>, SpaceError> {
+    crate::input::focus_preventer::SystemFocusStealPreventer::global()
+        .arm_disallowed_thief(pid, true, true);
+    let _ = set_ax_window_fullscreen(pid, wid, false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3500);
+    let mut exited_spaces = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(q) = crate::input::skylight::SpaceQuery::new() {
+            if let Some(cur) = q.window_space_ids(wid) {
+                let still_fs = cur.iter().any(|sid| fullscreen_space_ids.contains(sid));
+                if !still_fs && !cur.is_empty() {
+                    exited_spaces = Some(cur);
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+    // Restore the user's original Space once after the fullscreen transition
+    // completes (or times out), rather than hammering SLS every 60ms.
+    if let (Some(orig_sid), Some(disp_id)) = (orig_active_space, orig_display_id) {
+        if crate::input::skylight::get_active_space() != Some(orig_sid) {
+            if let Some(set_fn) = set_current_space_fn() {
+                let d_cf = CFString::new(disp_id);
+                unsafe { set_fn(cid, d_cf.as_concrete_TypeRef() as *const c_void, orig_sid) };
+            }
+        }
+    }
+    exited_spaces.ok_or_else(|| {
+        SpaceError::OperationFailed(format!(
+            "Timed out waiting for window {wid} (pid {pid}) to exit native Fullscreen before moving Spaces."
+        ))
+    })
+}
+
+fn press_dock_add_desktop_button() -> bool {
+    use crate::ax::bindings::{
+        copy_children, copy_string_attr, kAXErrorSuccess, perform_action,
+        AXUIElementCreateApplication, AXUIElementRef,
+    };
+    let Some(dock) = crate::apps::list_running_apps()
+        .into_iter()
+        .find(|a| a.bundle_id.as_deref() == Some("com.apple.dock"))
+    else {
+        return false;
+    };
+    unsafe fn walk(el: AXUIElementRef, depth: usize) -> bool {
+        if depth > 7 {
+            return false;
+        }
+        let role = copy_string_attr(el, "AXRole").unwrap_or_default();
+        let id = copy_string_attr(el, "AXIdentifier").unwrap_or_default();
+        let desc = copy_string_attr(el, "AXDescription")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if role == "AXButton" && (id.contains("add") || desc.contains("add desktop")) {
+            return perform_action(el, "AXPress") == kAXErrorSuccess;
+        }
+        let mut hit = false;
+        for ch in copy_children(el) {
+            if !hit && walk(ch, depth + 1) {
+                hit = true;
+            }
+            CFRelease(ch as _);
+        }
+        hit
+    }
+    unsafe {
+        let app = AXUIElementCreateApplication(dock.pid);
+        if app.is_null() {
+            return false;
+        }
+        let ok = walk(app, 0);
+        CFRelease(app as _);
+        ok
+    }
+}
+
+pub(super) fn send_ctrl_arrow_hid(key_code: u16) {
+    if let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) {
+        for down in [true, false] {
+            if let Ok(ev) = CGEvent::new_keyboard_event(src.clone(), key_code, down) {
+                ev.set_flags(CGEventFlags::CGEventFlagControl);
+                ev.post(CGEventTapLocation::HID);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+pub(super) fn poll_window_in_space(wid: u32, target: u64, timeout_ms: u64) -> (bool, Vec<u64>) {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut latest = Vec::new();
+    while Instant::now() < deadline {
+        if let Some(q) = crate::input::skylight::SpaceQuery::new() {
+            if let Some(ids) = q.window_space_ids(wid) {
+                latest = ids;
+                if latest.contains(&target) {
+                    return (true, latest);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (latest.contains(&target), latest)
+}
+
+pub(super) fn poll_active_space(target: u64, timeout_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        if crate::input::skylight::get_active_space() == Some(target) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    crate::input::skylight::get_active_space() == Some(target)
+}
+
+pub(super) fn poll_space_absent(space_id: u64, timeout_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        let exists = SpaceManager::list_spaces(None)
+            .displays
+            .iter()
+            .flat_map(|d| d.spaces.iter())
+            .any(|s| s.space_id == space_id);
+        if !exists {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
+}

@@ -1,0 +1,394 @@
+use super::*;
+use chrono::Duration as ChronoDuration;
+
+fn attributed(text: &str) -> Vec<u8> {
+    let mut blob = b"prefixNSString".to_vec();
+    blob.extend_from_slice(&[1, 0, 0x84, 1, b'+']);
+    if text.len() < 0x80 {
+        blob.push(text.len() as u8);
+    } else {
+        blob.push(0x81);
+        blob.extend_from_slice(&(text.len() as u16).to_le_bytes());
+    }
+    blob.extend_from_slice(text.as_bytes());
+    blob
+}
+
+fn attributed_with_mentions(text: &str, mentions: &[&str]) -> Vec<u8> {
+    let mut blob = attributed(text);
+    for handle in mentions {
+        blob.extend_from_slice(&[0x84, 0x01, b'+']);
+        blob.push(MENTION_KEY.len() as u8);
+        blob.extend_from_slice(MENTION_KEY);
+        // Simulate typedstream NSString backreference followed by \x01+ and length-prefixed handle
+        blob.extend_from_slice(&[0x86, 0x84, 0x02, 0x94, 0x84, 0x01, b'+']);
+        blob.push(handle.len() as u8);
+        blob.extend_from_slice(handle.as_bytes());
+    }
+    blob
+}
+
+fn create_address_book(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE ZABCDRECORD (
+            Z_PK INTEGER PRIMARY KEY,
+            ZFIRSTNAME TEXT,
+            ZLASTNAME TEXT,
+            ZORGANIZATION TEXT,
+            ZNICKNAME TEXT
+        );
+        CREATE TABLE ZABCDPHONENUMBER (
+            Z_PK INTEGER PRIMARY KEY,
+            ZOWNER INTEGER,
+            ZFULLNUMBER TEXT
+        );
+        CREATE TABLE ZABCDEMAILADDRESS (
+            Z_PK INTEGER PRIMARY KEY,
+            ZOWNER INTEGER,
+            ZADDRESSNORMALIZED TEXT
+        );
+        INSERT INTO ZABCDRECORD VALUES (1, 'Alice', 'Smith', 'Proxy Inc', NULL);
+        INSERT INTO ZABCDPHONENUMBER VALUES (1, 1, '(415) 555-1234');
+        INSERT INTO ZABCDEMAILADDRESS VALUES (1, 1, 'alice@example.com');
+        INSERT INTO ZABCDRECORD VALUES (2, NULL, NULL, 'Acme Corp', NULL);
+        INSERT INTO ZABCDPHONENUMBER VALUES (2, 2, '+1 (650) 555-9876');
+        "#,
+    )
+    .unwrap();
+}
+
+fn fixture() -> (tempfile::TempDir, MessagesStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        r#"
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT, room_name TEXT, display_name TEXT, service_name TEXT);
+        CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, service TEXT);
+        CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+        CREATE TABLE message (
+            ROWID INTEGER PRIMARY KEY, guid TEXT, date INTEGER, text TEXT, attributedBody BLOB,
+            is_from_me INTEGER, handle_id INTEGER, service TEXT, subject TEXT,
+            associated_message_guid TEXT, associated_message_type INTEGER,
+            associated_message_emoji TEXT, thread_originator_guid TEXT,
+            thread_originator_part TEXT
+        );
+        CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+        CREATE TABLE attachment (
+            ROWID INTEGER PRIMARY KEY, transfer_name TEXT, filename TEXT, mime_type TEXT,
+            uti TEXT, total_bytes INTEGER, is_sticker INTEGER
+        );
+        CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+        INSERT INTO chat VALUES (1, 'iMessage;-;chat123', 'chat123', 'chat123', 'Friends', 'iMessage');
+        INSERT INTO handle VALUES (1, '+14155551234', 'iMessage');
+        INSERT INTO chat_handle_join VALUES (1, 1);
+        "#,
+    )
+    .unwrap();
+    let now = Utc::now();
+    conn.execute(
+        "INSERT INTO message VALUES (1, 'msg-old', ?1, 'older', NULL, 0, 1, 'iMessage', NULL, NULL, NULL, NULL, NULL, NULL)",
+        params![to_apple_nanoseconds(now - ChronoDuration::minutes(2))],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message VALUES (2, 'msg-new', ?1, NULL, ?2, 1, NULL, 'iMessage', NULL, NULL, NULL, NULL, NULL, NULL)",
+        params![to_apple_nanoseconds(now), attributed("typed body")],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO chat_message_join VALUES (1, 1); INSERT INTO chat_message_join VALUES (1, 2);",
+    )
+    .unwrap();
+    drop(conn);
+    let ab_path = dir.path().join("AddressBook-v22.abcddb");
+    create_address_book(&ab_path);
+    let store = MessagesStore::new(path).with_address_book_paths([ab_path]);
+    (dir, store)
+}
+
+#[test]
+fn attributed_body_supports_short_and_extended_lengths() {
+    assert_eq!(
+        extract_attributed_body(&attributed("hello")).as_deref(),
+        Some("hello")
+    );
+    let long = "x".repeat(300);
+    assert_eq!(
+        extract_attributed_body(&attributed(&long)).as_deref(),
+        Some(long.as_str())
+    );
+    assert_eq!(extract_attributed_body(b"not a typedstream"), None);
+}
+
+#[test]
+fn apple_timestamp_round_trips_current_dates() {
+    let now = Utc::now();
+    let encoded = to_apple_nanoseconds(now);
+    let decoded = DateTime::parse_from_rfc3339(&apple_timestamp_rfc3339(encoded).unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    assert!((decoded - now).num_milliseconds().abs() <= 1);
+}
+
+#[test]
+fn read_only_fixture_returns_stable_newest_first_records() {
+    let (_dir, store) = fixture();
+    let access = store.check_access().unwrap();
+    assert_eq!(access.chat_count, 1);
+    assert_eq!(access.message_count, 2);
+    assert_eq!(access.error, None);
+
+    let chats = store.chats(20, 0).unwrap();
+    assert_eq!(chats.len(), 1);
+    assert_eq!(chats[0].guid, "iMessage;-;chat123");
+    assert_eq!(chats[0].participants, vec!["+14155551234"]);
+    assert_eq!(
+        chats[0].participant_names,
+        vec![ParticipantInfo {
+            handle: "+14155551234".to_string(),
+            name: Some("Alice Smith".to_string()),
+        }]
+    );
+
+    let messages = store.messages(MessageQuery::default()).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].guid, "msg-new");
+    assert_eq!(messages[0].text, "typed body");
+    assert_eq!(messages[1].text, "older");
+    assert_eq!(messages[1].sender.as_deref(), Some("+14155551234"));
+    assert_eq!(messages[1].sender_name.as_deref(), Some("Alice Smith"));
+}
+
+#[test]
+fn contact_resolution_populates_direct_chat_display_name_and_sources_db() {
+    let (dir, store) = fixture();
+    let source_dir = dir.path().join("Sources/source-1");
+    std::fs::create_dir_all(&source_dir).unwrap();
+    let source_ab = source_dir.join("AddressBook-v22.abcddb");
+    create_address_book(&source_ab);
+
+    let conn = Connection::open(store.path()).unwrap();
+    conn.execute(
+        "INSERT INTO chat VALUES (2, 'iMessage;-;+16505559876', '+16505559876', NULL, NULL, 'iMessage')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO handle VALUES (2, '+16505559876', 'iMessage')",
+        [],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO chat_handle_join VALUES (2, 2)", [])
+        .unwrap();
+    drop(conn);
+
+    let store = MessagesStore::new(store.path()).with_address_book_paths([source_ab]);
+    let chats = store.chats(20, 0).unwrap();
+    let direct = chats.iter().find(|c| c.row_id == 2).unwrap();
+    assert_eq!(direct.display_name.as_deref(), Some("Acme Corp"));
+    assert_eq!(
+        direct.participant_names,
+        vec![ParticipantInfo {
+            handle: "+16505559876".to_string(),
+            name: Some("Acme Corp".to_string()),
+        }]
+    );
+}
+
+#[test]
+fn inline_reply_context_resolves_originator_with_or_without_part_prefix() {
+    let (_dir, store) = fixture();
+    let conn = Connection::open(store.path()).unwrap();
+    let now = Utc::now();
+    conn.execute(
+        "INSERT INTO message VALUES (3, 'msg-reply', ?1, 'replying to you', NULL, 1, NULL, 'iMessage', NULL, NULL, NULL, NULL, 'p:0/msg-old', '0:0:5')",
+        params![to_apple_nanoseconds(now + ChronoDuration::seconds(10))],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO chat_message_join VALUES (1, 3)", [])
+        .unwrap();
+    drop(conn);
+
+    let messages = store.messages(MessageQuery::default()).unwrap();
+    let reply = messages.iter().find(|m| m.guid == "msg-reply").unwrap();
+    assert_eq!(reply.reply_to_guid.as_deref(), Some("p:0/msg-old"));
+    assert_eq!(
+        reply.reply_to,
+        Some(ReplySummary {
+            row_id: 1,
+            guid: "msg-old".to_string(),
+            sender: Some("+14155551234".to_string()),
+            sender_name: Some("Alice Smith".to_string()),
+            text: "older".to_string(),
+        })
+    );
+}
+
+#[test]
+fn attributed_mentions_extracts_handles_and_resolves_contact_names() {
+    let (_dir, store) = fixture();
+    let blob = attributed_with_mentions(
+        "Hey Alice and Bob",
+        &["+14155551234", "alice@example.com", "+12125550199"],
+    );
+    let handles = extract_attributed_mentions(&blob);
+    assert_eq!(
+        handles,
+        vec![
+            "+14155551234".to_string(),
+            "alice@example.com".to_string(),
+            "+12125550199".to_string()
+        ]
+    );
+
+    let conn = Connection::open(store.path()).unwrap();
+    let now = Utc::now();
+    conn.execute(
+        "INSERT INTO message VALUES (4, 'msg-mention', ?1, NULL, ?2, 0, 1, 'iMessage', NULL, NULL, NULL, NULL, NULL, NULL)",
+        params![to_apple_nanoseconds(now + ChronoDuration::seconds(20)), blob],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO chat_message_join VALUES (1, 4)", [])
+        .unwrap();
+    drop(conn);
+
+    let messages = store.messages(MessageQuery::default()).unwrap();
+    let msg = messages.iter().find(|m| m.guid == "msg-mention").unwrap();
+    assert_eq!(msg.text, "Hey Alice and Bob");
+    assert_eq!(
+        msg.mentions,
+        vec![
+            Mention {
+                handle: "+14155551234".to_string(),
+                name: Some("Alice Smith".to_string()),
+            },
+            Mention {
+                handle: "alice@example.com".to_string(),
+                name: Some("Alice Smith".to_string()),
+            },
+            Mention {
+                handle: "+12125550199".to_string(),
+                name: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn reactions_aggregate_adds_and_fold_removals_on_target_messages() {
+    let (_dir, store) = fixture();
+    let conn = Connection::open(store.path()).unwrap();
+    let now = Utc::now();
+    conn.execute(
+        "INSERT INTO handle VALUES (2, 'alice@example.com', 'iMessage')",
+        [],
+    )
+    .unwrap();
+    // 1) +14155551234 adds a heart (2000) to p:0/msg-old
+    conn.execute(
+        "INSERT INTO message VALUES (10, 'tap-1', ?1, 'Loved an image', NULL, 0, 1, 'iMessage', NULL, 'p:0/msg-old', 2000, NULL, NULL, NULL)",
+        params![to_apple_nanoseconds(now + ChronoDuration::seconds(1))],
+    )
+    .unwrap();
+    // 2) Me adds a custom emoji (2006) to p:1/msg-old
+    conn.execute(
+        "INSERT INTO message VALUES (11, 'tap-2', ?1, 'Reacted 🔥', NULL, 1, NULL, 'iMessage', NULL, 'p:1/msg-old', 2006, '🔥', NULL, NULL)",
+        params![to_apple_nanoseconds(now + ChronoDuration::seconds(2))],
+    )
+    .unwrap();
+    // 3) alice@example.com adds a like (2001) to msg-old
+    conn.execute(
+        "INSERT INTO message VALUES (12, 'tap-3', ?1, 'Liked', NULL, 0, 2, 'iMessage', NULL, 'msg-old', 2001, NULL, NULL, NULL)",
+        params![to_apple_nanoseconds(now + ChronoDuration::seconds(3))],
+    )
+    .unwrap();
+    // 4) +14155551234 removes heart (3000) from p:0/msg-old
+    conn.execute(
+        "INSERT INTO message VALUES (13, 'tap-4', ?1, 'Removed a heart', NULL, 0, 1, 'iMessage', NULL, 'p:0/msg-old', 3000, NULL, NULL, NULL)",
+        params![to_apple_nanoseconds(now + ChronoDuration::seconds(4))],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO chat_message_join VALUES (1, 10);
+         INSERT INTO chat_message_join VALUES (1, 11);
+         INSERT INTO chat_message_join VALUES (1, 12);
+         INSERT INTO chat_message_join VALUES (1, 13);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let messages = store.messages(MessageQuery::default()).unwrap();
+    let target = messages.iter().find(|m| m.guid == "msg-old").unwrap();
+    assert_eq!(
+        target.reactions,
+        vec![
+            AppliedReaction {
+                kind: "emoji".to_string(),
+                emoji: Some("🔥".to_string()),
+                sender: None,
+                sender_name: None,
+                is_from_me: true,
+            },
+            AppliedReaction {
+                kind: "like".to_string(),
+                emoji: None,
+                sender: Some("alice@example.com".to_string()),
+                sender_name: Some("Alice Smith".to_string()),
+                is_from_me: false,
+            },
+        ]
+    );
+}
+
+#[test]
+fn access_check_reports_missing_history_without_failing_the_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MessagesStore::new(dir.path().join("missing-chat.db"));
+
+    let access = store.check_access().unwrap();
+
+    assert!(!access.readable);
+    assert_eq!(access.chat_count, 0);
+    assert!(access.error.unwrap().contains("has not been created"));
+}
+
+#[test]
+fn filters_and_search_share_the_typed_body_path() {
+    let (_dir, store) = fixture();
+    let query = MessageQuery {
+        chat: Some("chat123".to_string()),
+        handle: None,
+        since: Some(Utc::now() - ChronoDuration::hours(1)),
+        until: None,
+        limit: 10,
+        offset: 0,
+    };
+    let messages = store.messages(query.clone()).unwrap();
+    assert_eq!(messages.len(), 2);
+    let matches = store.search("typed", query).unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].guid, "msg-new");
+}
+
+#[test]
+fn date_bounds_are_inclusive_since_and_exclusive_until() {
+    let (_dir, store) = fixture();
+    let now = Utc::now();
+    let messages = store
+        .messages(MessageQuery {
+            chat: None,
+            handle: None,
+            since: Some(now - ChronoDuration::minutes(1)),
+            until: Some(now + ChronoDuration::seconds(1)),
+            limit: 10,
+            offset: 0,
+        })
+        .unwrap();
+
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].guid, "msg-new");
+}
