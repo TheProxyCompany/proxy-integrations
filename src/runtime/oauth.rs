@@ -342,7 +342,6 @@ fn generate_state() -> String {
 }
 
 /// Generate a PKCE code verifier
-#[allow(dead_code)]
 fn generate_code_verifier() -> String {
     format!(
         "{}{}{}",
@@ -353,7 +352,6 @@ fn generate_code_verifier() -> String {
 }
 
 /// Generate PKCE code challenge from verifier
-#[allow(dead_code)]
 fn generate_code_challenge(verifier: &str) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use sha2::{Digest, Sha256};
