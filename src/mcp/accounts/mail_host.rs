@@ -1,0 +1,111 @@
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+pub const DEFAULT_PROXY_ING_EMAIL: &str = "proxy@proxy.ing";
+
+pub fn is_claimed_proxy_ing_email(address: &str) -> bool {
+    let lower = address.trim().to_ascii_lowercase();
+    let Some(username) = lower
+        .strip_suffix("@proxy.ing")
+        .or_else(|| lower.strip_suffix(".proxy.ing"))
+    else {
+        return false;
+    };
+    let username = username.trim();
+    !username.is_empty() && !matches!(username, "proxy" | "you")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyIngMailMessage {
+    pub id: String,
+    pub thread_id: String,
+    pub mailbox: String,
+    pub direction: String,
+    pub address: String,
+    pub from_address: String,
+    pub from_name: Option<String>,
+    pub to_addresses: Vec<String>,
+    pub cc_addresses: Vec<String>,
+    pub subject: String,
+    pub snippet: String,
+    pub body_text: String,
+    pub body_html: Option<String>,
+    pub unread: bool,
+    pub starred: bool,
+    #[serde(default)]
+    pub spf_verified: bool,
+    #[serde(default)]
+    pub dkim_verified: bool,
+    #[serde(default)]
+    pub provider_message_id: Option<String>,
+    #[serde(default)]
+    pub authentication_results: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl ProxyIngMailMessage {
+    pub fn make_snippet(body_text: &str) -> String {
+        let collapsed = body_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut snippet: String = collapsed.chars().take(160).collect();
+        if collapsed.chars().count() > 160 {
+            snippet.push('…');
+        }
+        snippet
+    }
+}
+
+pub fn strip_reply_prefixes(subject: &str) -> &str {
+    let mut current = subject.trim();
+    loop {
+        let lower = current.to_ascii_lowercase();
+        if lower.starts_with("re:") {
+            current = current[3..].trim();
+        } else {
+            break;
+        }
+    }
+    current
+}
+
+pub struct OutboundMailRequest {
+    pub to_addresses: Vec<String>,
+    pub cc_addresses: Vec<String>,
+    pub from_name: Option<String>,
+    pub subject: String,
+    pub body_text: String,
+    pub body_html: Option<String>,
+    pub thread_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub is_draft: bool,
+}
+
+#[async_trait::async_trait]
+pub trait MailHost: Send + Sync {
+    fn mailbox(&self) -> Result<Box<dyn Mailbox>, String>;
+    async fn dispatch(
+        self: Arc<Self>,
+        request: OutboundMailRequest,
+    ) -> Result<ProxyIngMailMessage, String>;
+}
+pub trait Mailbox {
+    fn ensure_welcome_proxy_ing_mail(&self) -> Result<(), String>;
+    fn unread_proxy_ing_mail_count(&self, mailbox: Option<&str>) -> Result<usize, String>;
+    fn mailbox_proxy_ing_mail_count(&self, mailbox: &str) -> Result<usize, String>;
+    fn list_proxy_ing_mail_messages(
+        &self,
+        mailbox: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ProxyIngMailMessage>, String>;
+    fn get_proxy_ing_mail_message(&self, id: &str) -> Result<Option<ProxyIngMailMessage>, String>;
+    fn list_proxy_ing_mail_thread_messages(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<ProxyIngMailMessage>, String>;
+    fn mark_proxy_ing_mail_read(
+        &self,
+        id: &str,
+        unread: bool,
+    ) -> Result<Option<ProxyIngMailMessage>, String>;
+    fn resolve_local_proxy_ing_email_address(&self) -> String;
+}
