@@ -115,7 +115,7 @@ pub fn tools() -> Vec<ToolDefinition> {
             name: "mail_send".to_string(),
             title: Some("Send Mail".to_string()),
             description:
-                "Start an email or pass reply_to_id to reply in its original thread. External agent sends await approval in Proxy."
+                "Start an email or pass reply_to_id to reply in its original thread. Agent sends await approval in Proxy."
                     .to_string(),
             annotations: write_annotations(),
             input_schema: compose_schema(&provider_enum),

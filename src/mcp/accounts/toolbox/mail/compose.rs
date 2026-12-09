@@ -22,12 +22,9 @@ fn unfold_header(raw: &str) -> Result<String, String> {
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\r' || ch == '\n' {
-            let mut lookahead = chars.clone();
-            if ch == '\r' && lookahead.peek() == Some(&'\n') {
-                lookahead.next();
-            }
-            if matches!(lookahead.peek(), Some(' ' | '\t')) {
-                chars = lookahead;
+            if (ch != '\r' || chars.next() == Some('\n'))
+                && matches!(chars.peek(), Some(' ' | '\t'))
+            {
                 while matches!(chars.peek(), Some(' ' | '\t')) {
                     chars.next();
                 }
@@ -88,7 +85,7 @@ fn addresses(value: &Value) -> Result<Vec<String>, String> {
     Ok(output)
 }
 
-fn internal(recipients: &[String], cc: &[String], bcc: &[String]) -> bool {
+fn all_recipients_are_proxy_ing(recipients: &[String], cc: &[String], bcc: &[String]) -> bool {
     !recipients.is_empty()
         && recipients.iter().chain(cc).chain(bcc).all(|address| {
             address
@@ -194,7 +191,7 @@ async fn prepare(
             external_parent(id, &explicit).await?
         }
     } else if targets_only_proxy_ing(&explicit, &local)
-        || (!has_explicit_mail_selector(&explicit) && internal(&to, &cc, &bcc))
+        || (!has_explicit_mail_selector(&explicit) && all_recipients_are_proxy_ing(&to, &cc, &bcc))
     {
         ("proxy.ing".into(), Value::Null)
     } else {
@@ -393,7 +390,7 @@ async fn prepare(
     if provider == "local" && content_type == "text/html" {
         return Err("Apple Mail automation requires a plain text body".into());
     }
-    let mailbox = string(&["mailbox"]).or_else(|| {
+    let mailbox = string(&["mailbox_path", "mailbox"]).or_else(|| {
         args["mailbox"]
             .as_str()
             .map(str::trim)
@@ -438,10 +435,7 @@ pub async fn compose(
             caller,
             ToolCaller::Owner | ToolCaller::Address { owner_proven: true }
         );
-    let result = if !draft
-        && requires_person
-        && (mail.provider != "proxy.ing" || !internal(&mail.to, &mail.cc, &mail.bcc))
-    {
+    let result = if !draft && requires_person {
         match host {
             Some(host) => host.stage_outbound_mail_move(mail, agent, seat).await,
             None => Err("Mail approval is unavailable. Nothing was sent.".into()),
