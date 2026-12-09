@@ -77,6 +77,7 @@ pub struct OutboundMailRequest {
     pub subject: String,
     pub body_text: String,
     pub body_html: Option<String>,
+    pub reply_to_id: Option<String>,
     pub thread_id: Option<String>,
     pub in_reply_to: Option<String>,
     pub is_draft: bool,

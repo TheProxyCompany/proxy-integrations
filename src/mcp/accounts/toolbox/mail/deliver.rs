@@ -83,6 +83,10 @@ async fn dispatch_mail(
                     subject: mail.subject.clone(),
                     body_text: mail.body.clone(),
                     body_html: (mail.content_type == "text/html").then(|| mail.body.clone()),
+                    reply_to_id: match &mail.compose {
+                        ComposeIntent::Reply { reply_to_id, .. } => Some(reply_to_id.clone()),
+                        ComposeIntent::NewThread => None,
+                    },
                     thread_id: mail.thread_id.clone(),
                     in_reply_to: mail.in_reply_to.clone(),
                     is_draft: draft,
