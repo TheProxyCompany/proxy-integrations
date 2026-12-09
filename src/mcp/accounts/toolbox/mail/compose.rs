@@ -17,6 +17,41 @@ fn header(value: &str) -> Result<&str, String> {
     Ok(value)
 }
 
+fn unfold_header(raw: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' || ch == '\n' {
+            let mut lookahead = chars.clone();
+            if ch == '\r' && lookahead.peek() == Some(&'\n') {
+                lookahead.next();
+            }
+            if matches!(lookahead.peek(), Some(' ' | '\t')) {
+                chars = lookahead;
+                while matches!(chars.peek(), Some(' ' | '\t')) {
+                    chars.next();
+                }
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+                continue;
+            }
+            return Err("Mail headers cannot contain control characters".into());
+        }
+        if ch == '\t' {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            continue;
+        }
+        if ch.is_control() {
+            return Err("Mail headers cannot contain control characters".into());
+        }
+        out.push(ch);
+    }
+    Ok(out.trim().to_owned())
+}
+
 fn addresses(value: &Value) -> Result<Vec<String>, String> {
     let mut output = Vec::new();
     let items = match value {
@@ -115,10 +150,14 @@ async fn prepare(
     }
     let parent_key = ["reply_to_id", "in_reply_to_message_id", "reply_to"]
         .into_iter()
-        .find_map(|key| args.get(key))
+        .find_map(|key| args.get(key).filter(|value| !value.is_null()))
         .or_else(|| {
             (name == "mail_reply")
-                .then(|| args.get("id").or_else(|| args.get("thread_id")))
+                .then(|| {
+                    args.get("id")
+                        .filter(|value| !value.is_null())
+                        .or_else(|| args.get("thread_id").filter(|value| !value.is_null()))
+                })
                 .flatten()
         });
     let parent_id = match parent_key {
@@ -131,7 +170,7 @@ async fn prepare(
         None if name == "mail_reply" => return Err("Missing parent message ID".into()),
         None => None,
     };
-    let reply_all = match args.get("reply_all") {
+    let reply_all = match args.get("reply_all").filter(|value| !value.is_null()) {
         Some(value) => value.as_bool().ok_or("reply_all must be true or false")?,
         None => false,
     };
@@ -284,13 +323,18 @@ async fn prepare(
     if to.is_empty() {
         return Err("Missing primary mail recipient".into());
     }
-    let subject = match args["subject"].as_str() {
-        Some(s) if !s.trim().is_empty() => s.to_owned(),
-        _ if parent_id.is_some() => format!(
-            "Re: {}",
-            strip_reply_prefixes(parent["subject"].as_str().unwrap_or("(no subject)"))
-        ),
-        _ => return Err("Missing mail subject".into()),
+    let parent_subject = strip_reply_prefixes(parent["subject"].as_str().unwrap_or_default());
+    let explicit_subject = args["subject"].as_str().filter(|s| !s.trim().is_empty());
+    let subject = match explicit_subject {
+        Some(s) => s.to_owned(),
+        None if parent_id.is_some() => {
+            if parent_subject.is_empty() {
+                "Re: (no subject)".to_owned()
+            } else {
+                format!("Re: {parent_subject}")
+            }
+        }
+        None => return Err("Missing mail subject".into()),
     };
     header(&subject)?;
     let content_type = args["content_type"].as_str().unwrap_or("text/plain");
@@ -298,12 +342,22 @@ async fn prepare(
         return Err("Unsupported mail body format".into());
     }
     let string = |keys: &[&str]| field(keys).and_then(Value::as_str).map(str::to_owned);
-    for value in ["internet_message_id", "parent_message_id", "references"]
-        .iter()
-        .filter_map(|key| parent[key].as_str())
-    {
-        header(value)?;
-    }
+    let unfolded = |keys: &[&str]| -> Result<Option<String>, String> {
+        match string(keys) {
+            Some(value) => {
+                let cleaned = unfold_header(&value)?;
+                Ok((!cleaned.is_empty()).then_some(cleaned))
+            }
+            None => Ok(None),
+        }
+    };
+    let internet_message_id = unfolded(&["internet_message_id"])?;
+    let references = unfolded(&["references", "parent_message_id"])?;
+    let in_reply_to = if internet_message_id.is_some() {
+        internet_message_id.clone()
+    } else {
+        unfolded(&["provider_message_id", "message_id", "id"])?
+    };
     let parent_excerpt = parent_id.map(|id| {
         format!(
             "{} · {}\n{}\n{}\n{}",
@@ -317,15 +371,21 @@ async fn prepare(
         .take(2000)
         .collect()
     });
+    if provider == "proxy.ing" && !bcc.is_empty() {
+        return Err(
+            "The proxy.ing relay cannot deliver blind copies. Select another sender.".into(),
+        );
+    }
     if provider == "google" && parent_id.is_some() {
-        if string(&["internet_message_id"])
+        if internet_message_id
+            .as_deref()
             .is_none_or(|id| !id.starts_with('<') || !id.ends_with('>'))
             || string(&["thread_id"]).is_none()
         {
             return Err("The Gmail parent has no message or thread identifier".into());
         }
-        if strip_reply_prefixes(&subject)
-            != strip_reply_prefixes(parent["subject"].as_str().unwrap_or_default())
+        if (explicit_subject.is_some() || !parent_subject.is_empty())
+            && strip_reply_prefixes(&subject) != parent_subject
         {
             return Err("Keep the Gmail subject unchanged to reply in this thread".into());
         }
@@ -333,6 +393,13 @@ async fn prepare(
     if provider == "local" && content_type == "text/html" {
         return Err("Apple Mail automation requires a plain text body".into());
     }
+    let mailbox = string(&["mailbox"]).or_else(|| {
+        args["mailbox"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
     Ok(StagedOutboundMailMove {
         provider,
         account,
@@ -345,14 +412,9 @@ async fn prepare(
         content_type: content_type.into(),
         compose,
         thread_id: string(&["thread_id"]),
-        in_reply_to: string(&[
-            "internet_message_id",
-            "provider_message_id",
-            "message_id",
-            "id",
-        ]),
-        references: string(&["references", "parent_message_id"]),
-        mailbox: string(&["mailbox"]),
+        in_reply_to,
+        references,
+        mailbox,
         parent_excerpt,
     })
 }
