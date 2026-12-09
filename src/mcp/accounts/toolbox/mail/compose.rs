@@ -3,10 +3,8 @@ use super::proxy_ing::{
     resolve_proxy_ing_account, targets_only_proxy_ing,
 };
 use crate::mcp::accounts::mail_host::{
-    strip_reply_prefixes, ComposeIntent, MailHost, OutboundMailRequest, StagedOutboundMailMove,
+    strip_reply_prefixes, ComposeIntent, MailHost, StagedOutboundMailMove,
 };
-use crate::ToolCallResultExt as _;
-use proxy_node_server::mcp_protocol::{ToolCallResult, ToolCaller};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -94,7 +92,7 @@ fn all_recipients_are_proxy_ing(recipients: &[String], cc: &[String], bcc: &[Str
         })
 }
 
-async fn bridge(command: &str, args: &Value) -> Result<Value, String> {
+pub(super) async fn bridge(command: &str, args: &Value) -> Result<Value, String> {
     crate::bridge::call_swift_async(command, args)
         .await
         .map_err(|error| error.to_string())
@@ -128,7 +126,7 @@ async fn external_parent(id: &str, args: &Value) -> Result<(String, Value), Stri
     Ok(matches.pop().unwrap())
 }
 
-async fn prepare(
+pub(super) async fn prepare(
     name: &str,
     args: &Value,
     host: &Option<Arc<dyn MailHost>>,
@@ -326,7 +324,11 @@ async fn prepare(
         Some(s) => s.to_owned(),
         None if parent_id.is_some() => {
             if parent_subject.is_empty() {
-                "Re: (no subject)".to_owned()
+                if provider == "google" {
+                    "Re:".to_owned()
+                } else {
+                    "Re: (no subject)".to_owned()
+                }
             } else {
                 format!("Re: {parent_subject}")
             }
@@ -353,7 +355,13 @@ async fn prepare(
     let in_reply_to = if internet_message_id.is_some() {
         internet_message_id.clone()
     } else {
-        unfolded(&["provider_message_id", "message_id", "id"])?
+        let fallback = unfolded(&["message_id", "provider_message_id"])?
+            .filter(|value| !value.starts_with("internal:"));
+        if fallback.is_some() {
+            fallback
+        } else {
+            unfolded(&["id"])?
+        }
     };
     let parent_excerpt = parent_id.map(|id| {
         format!(
@@ -381,9 +389,7 @@ async fn prepare(
         {
             return Err("The Gmail parent has no message or thread identifier".into());
         }
-        if (explicit_subject.is_some() || !parent_subject.is_empty())
-            && strip_reply_prefixes(&subject) != parent_subject
-        {
+        if strip_reply_prefixes(&subject) != parent_subject {
             return Err("Keep the Gmail subject unchanged to reply in this thread".into());
         }
     }
@@ -416,99 +422,3 @@ async fn prepare(
     })
 }
 
-pub async fn compose(
-    name: &str,
-    args: &Value,
-    host: Option<Arc<dyn MailHost>>,
-    caller: ToolCaller,
-    agent: Option<String>,
-    seat: Option<String>,
-) -> ToolCallResult {
-    let mail = match prepare(name, args, &host).await {
-        Ok(mail) => mail,
-        Err(error) => return ToolCallResult::error(error),
-    };
-    let draft = name == "mail_create_draft";
-    let requires_person = seat.is_some()
-        || agent.is_some()
-        || !matches!(
-            caller,
-            ToolCaller::Owner | ToolCaller::Address { owner_proven: true }
-        );
-    let result = if !draft && requires_person {
-        match host {
-            Some(host) => host.stage_outbound_mail_move(mail, agent, seat).await,
-            None => Err("Mail approval is unavailable. Nothing was sent.".into()),
-        }
-    } else {
-        deliver(&mail, host, draft).await
-    };
-    match result {
-        Ok(value) => ToolCallResult::structured(value),
-        Err(error) => ToolCallResult::error(error),
-    }
-}
-
-pub async fn deliver(
-    mail: &StagedOutboundMailMove,
-    host: Option<Arc<dyn MailHost>>,
-    draft: bool,
-) -> Result<Value, String> {
-    if mail.provider == "proxy.ing" {
-        let host = host.ok_or("Mail storage unavailable")?;
-        if !mail.bcc.is_empty() {
-            return Err(
-                "The proxy.ing relay cannot deliver blind copies. Select another sender.".into(),
-            );
-        }
-        if !host
-            .mailbox()?
-            .resolve_local_proxy_ing_email_address()
-            .eq_ignore_ascii_case(&mail.from)
-        {
-            return Err("The approved sender account changed".into());
-        }
-        let saved = host
-            .clone()
-            .dispatch(OutboundMailRequest {
-                to_addresses: mail.to.clone(),
-                cc_addresses: mail.cc.clone(),
-                from_name: None,
-                subject: mail.subject.clone(),
-                body_text: mail.body.clone(),
-                body_html: (mail.content_type == "text/html").then(|| mail.body.clone()),
-                thread_id: mail.thread_id.clone(),
-                in_reply_to: mail.in_reply_to.clone(),
-                is_draft: draft,
-            })
-            .await?;
-        if let ComposeIntent::Reply { reply_to_id, .. } = &mail.compose {
-            if !draft {
-                if let Ok(db) = host.mailbox() {
-                    let _ = db.mark_proxy_ing_mail_read(reply_to_id, false);
-                }
-            }
-        }
-        return Ok(
-            json!({"ok":true,"status":if draft{"draft"}else{"sent"},"provider":mail.provider,"account":mail.from,"thread_id":saved.thread_id,"message":saved}),
-        );
-    }
-    let payload = serde_json::to_value(mail).map_err(|error| error.to_string())?;
-    let result = bridge(
-        if draft {
-            "mail.create_draft"
-        } else {
-            "mail.send"
-        },
-        &payload,
-    )
-    .await?;
-    if !result["results"].as_array().is_some_and(|entries| {
-        entries.len() == 1
-            && entries[0]["provider"] == mail.provider
-            && entries[0]["result"]["succeeded"] == true
-    }) {
-        return Err("The mail provider did not confirm the operation".into());
-    }
-    Ok(result)
-}

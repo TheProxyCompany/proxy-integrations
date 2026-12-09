@@ -1,9 +1,10 @@
 //! Mail MCP tool definitions, surface, and multi-provider routing.
 
 mod compose;
+mod deliver;
 mod proxy_ing;
 
-pub use compose::{compose, deliver};
+pub use deliver::{compose, deliver_approved, save_draft};
 
 use std::sync::Arc;
 

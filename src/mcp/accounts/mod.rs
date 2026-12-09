@@ -91,6 +91,10 @@ impl McpToolSurface for MailToolSurface {
         ToolGrant::Seat
     }
 
+    fn allows_unattributed_owner(&self) -> bool {
+        false
+    }
+
     fn harness_seat_may_call(&self, name: &str) -> bool {
         name == "mail_reply" || self.tools.iter().any(|tool| tool.name == name)
     }
