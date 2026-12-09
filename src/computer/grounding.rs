@@ -92,6 +92,11 @@ fn window(_: Option<i32>, _: Option<u32>) -> Result<(i32, u32), ToolResult> {
 
 #[async_trait]
 impl WindowLocator for Locator {
+    #[cfg(target_os = "macos")]
+    fn window_owner_pid(&self, window_id: u32) -> Option<i32> {
+        platform_macos::windows::window_info_by_id(window_id).map(|info| info.pid)
+    }
+
     async fn resolve(
         &self,
         registry: &ToolRegistry,
@@ -130,7 +135,28 @@ impl WindowLocator for Locator {
                         )
                     })
                 })
+                .await;
+            let parked = match parked {
+                Ok(parked) => parked,
+                Err(not_parked) => {
+                    if let (None, Some(wid)) = (pid, id) {
+                        if let Ok((owner_pid, wid)) = window(None, Some(wid)) {
+                            registry.authorize_grounding_target(owner_pid, wid).await?;
+                        }
+                    }
+                    return Err(not_parked);
+                }
+            };
+            registry
+                .authorize_grounding_target(parked.frame.pid, parked.frame.window_id)
                 .await?;
+            if let (None, Some(wid)) = (pid, id) {
+                if wid != parked.frame.window_id {
+                    if let Ok((owner_pid, wid)) = window(None, Some(wid)) {
+                        registry.authorize_grounding_target(owner_pid, wid).await?;
+                    }
+                }
+            }
             if pid.is_some_and(|pid| pid != parked.frame.pid)
                 || id.is_some_and(|id| id != parked.frame.window_id)
             {
@@ -145,6 +171,7 @@ impl WindowLocator for Locator {
             }
         }
         let (pid, id) = window(pid, id)?;
+        registry.authorize_grounding_target(pid, id).await?;
         let mut read = json!({"pid":pid,"window_id":id});
         if let Some(session) = args.get("session") {
             read["session"] = session.clone();

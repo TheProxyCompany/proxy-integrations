@@ -31,6 +31,17 @@ pub enum PolicyEngine {
 }
 
 impl PolicyEngine {
+    fn explicitly_denies_tool(&self, tool: &str) -> bool {
+        let tool = canonical_tool_name(tool);
+        match self {
+            #[cfg(feature = "yaml")]
+            Self::Yaml(policy) => !policy.is_potentially_listable(tool),
+            #[cfg(feature = "rego")]
+            Self::Rego(_) => false,
+            #[cfg(not(any(feature = "yaml", feature = "rego")))]
+            Self::Disabled => true,
+        }
+    }
     /// Load an explicitly configured policy file or Rego policy directory.
     ///
     /// Callers represent an *unset* policy as `None` before invoking this
@@ -291,6 +302,27 @@ fn authorize_policy_layers<'a>(
     Ok(())
 }
 
+/// Check that configured policy layers are valid and do not unconditionally
+/// deny `tool` before a grounded target's `(pid, window_id)` has been resolved.
+/// Argument-dependent YAML constraints and Rego rules remain pending until the
+/// resolved target is evaluated in full.
+pub fn authorize_pending_tool_call(tool: &str) -> Result<(), AuthorizationError> {
+    let managed = configured_managed_policy()
+        .map_err(|message| AuthorizationError::Loading(format!("managed policy: {message}")))?;
+    let user = configured_policy()
+        .map_err(|message| AuthorizationError::Loading(format!("user policy: {message}")))?;
+    for (name, policy) in [("managed", managed), ("user", user)] {
+        if let Some(policy) = policy {
+            if policy.explicitly_denies_tool(tool) {
+                return Err(AuthorizationError::Denied(format!(
+                    "{name} policy: tool '{tool}' is not allowed"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Canonical process-wide capability-policy decision for one tool call.
 ///
 /// Every daemon dispatch path must call this function immediately before
@@ -435,13 +467,20 @@ impl YamlPolicy {
     /// must not hide it just because a call with empty arguments would be
     /// denied by unsatisfied constraints.
     fn is_potentially_listable(&self, tool: &str) -> bool {
-        let same =
-            |name: &str| crate::grounding::native_tool(name) == crate::grounding::native_tool(tool);
-        if self.denied_tools.iter().any(|denied| same(denied)) {
+        let native = crate::grounding::native_tool(tool);
+        if self
+            .denied_tools
+            .iter()
+            .any(|denied| crate::grounding::native_tool(denied) == native)
+        {
             return false;
         }
-        self.allowed_tools.iter().any(|allowed| same(allowed))
-            || self.rules.iter().any(|rule| same(&rule.tool))
+        let permits = |allowed: &str| {
+            allowed == tool
+                || (allowed != "left_click" && crate::grounding::native_tool(allowed) == native)
+        };
+        self.allowed_tools.iter().any(|allowed| permits(allowed))
+            || self.rules.iter().any(|rule| permits(&rule.tool))
     }
 }
 
@@ -1015,6 +1054,9 @@ allow if {
         );
         let args = serde_json::json!({});
         let left = yaml_policy("allow: [left_click, computer_point]\n");
+        assert!(left.is_potentially_listable("left_click"));
+        assert!(left.is_potentially_listable("locate"));
+        assert!(!left.is_potentially_listable("click"));
         assert_eq!(left.evaluate("left_click", &args), PolicyDecision::Allow);
         assert_eq!(left.evaluate("locate", &args), PolicyDecision::Allow);
         assert!(matches!(

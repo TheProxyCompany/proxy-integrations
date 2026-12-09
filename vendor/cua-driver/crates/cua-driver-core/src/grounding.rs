@@ -45,12 +45,19 @@ impl GroundingCapture {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct GroundingAuthSeed {
+    pub permission_name: String,
+    pub public_args: Value,
+}
+
 tokio::task_local! {
     pub static LOCATOR: Arc<dyn WindowLocator>;
     pub static CAPTURE: RefCell<GroundingCapture>;
     pub static ACTION_FRAME: GroundingFrame;
     pub static PARKED: RefCell<Option<ParkedCursor>>;
     pub static CLEAR_PARKED: bool;
+    pub static GROUNDING_AUTH: GroundingAuthSeed;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -121,6 +128,10 @@ impl WindowGrounding {
 
 #[async_trait]
 pub trait WindowLocator: Send + Sync {
+    fn window_owner_pid(&self, _window_id: u32) -> Option<i32> {
+        None
+    }
+
     async fn resolve(
         &self,
         registry: &ToolRegistry,

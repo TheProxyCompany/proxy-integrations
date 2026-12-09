@@ -112,8 +112,6 @@ impl Tool for MoveCursorTool {
         }
 
         if args.opt_str("scope").as_deref() == Some("desktop") {
-            let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
-            self.state.cursor_registry.clear_parked_window(&cursor_id);
             let input = match parse_typed_projection::<MoveCursorInput>("move_cursor", &args) {
                 Ok(input) => input,
                 Err(result) => return result,
@@ -161,8 +159,6 @@ impl Tool for MoveCursorTool {
         let (match_label, match_role, has_semantic_selector) =
             super::click::target_helpers::extract_semantic_selector(&args);
         if args.get("element_token").is_some_and(|v| !v.is_null()) || has_semantic_selector {
-            let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
-            self.state.cursor_registry.clear_parked_window(&cursor_id);
             let pid = match super::target_pid(&self.state, &args) {
                 Ok(v) => v,
                 Err(e) => return e,
@@ -245,8 +241,6 @@ impl Tool for MoveCursorTool {
         if let (Some(pid), Some(wid)) = (args.opt_i64("pid"), args.opt_u64("window_id")) {
             return self.move_over_window(&args, pid as i32, wid as u32).await;
         }
-        let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
-        self.state.cursor_registry.clear_parked_window(&cursor_id);
         if !self.state.cursor_overlay_available {
             return super::cursor_overlay_unavailable();
         }
@@ -276,8 +270,6 @@ impl Tool for MoveCursorTool {
 impl MoveCursorTool {
     async fn move_over_window(&self, args: &Value, pid: i32, wid: u32) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
-        let cursor_id = super::cursor_tools::resolve_cursor_key(args);
-        self.state.cursor_registry.clear_parked_window(&cursor_id);
         if !self.state.cursor_overlay_available {
             return super::cursor_overlay_unavailable();
         }
@@ -314,11 +306,10 @@ impl MoveCursorTool {
         (display_x, display_y): (f64, f64),
         frame: super::px_frame::WindowPxFrame,
     ) -> ToolResult {
-        let cursor_id = super::cursor_tools::resolve_cursor_key(args);
-        self.state.cursor_registry.clear_parked_window(&cursor_id);
         if !self.state.cursor_overlay_available {
             return super::cursor_overlay_unavailable();
         }
+        let cursor_id = super::cursor_tools::resolve_cursor_key(args);
         let (screen_x, screen_y, local_x, local_y) = frame.to_screen(native_x, native_y);
         if !frame.contains_or_owned_popup(pid, wid, screen_x, screen_y) {
             return ToolResult::error(format!(
