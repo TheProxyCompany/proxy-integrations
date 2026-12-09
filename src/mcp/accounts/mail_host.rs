@@ -79,8 +79,44 @@ pub struct OutboundMailRequest {
     pub is_draft: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "intent", rename_all = "snake_case")]
+pub enum ComposeIntent {
+    NewThread,
+    Reply {
+        reply_to_id: String,
+        reply_all: bool,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StagedOutboundMailMove {
+    pub provider: String,
+    pub account: String,
+    pub from: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub content_type: String,
+    #[serde(flatten)]
+    pub compose: ComposeIntent,
+    pub thread_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+    pub mailbox: Option<String>,
+    pub parent_excerpt: Option<String>,
+}
+
 #[async_trait::async_trait]
 pub trait MailHost: Send + Sync {
+    async fn stage_outbound_mail_move(
+        self: Arc<Self>,
+        request: StagedOutboundMailMove,
+        agent: Option<String>,
+        seat: Option<String>,
+    ) -> Result<serde_json::Value, String>;
     fn mailbox(&self) -> Result<Box<dyn Mailbox>, String>;
     async fn dispatch(
         self: Arc<Self>,
