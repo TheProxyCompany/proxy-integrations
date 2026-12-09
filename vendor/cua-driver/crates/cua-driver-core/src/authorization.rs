@@ -869,6 +869,7 @@ fn advertised_enforcement_for(tool: &str) -> RiskEnforcement {
 /// Highest reviewed risk advertised for a tool. Runtime authorization uses
 /// [`classify_tool_call`] so compound tools can narrow to a typed operation.
 pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
+    let tool = crate::grounding::native_tool(tool);
     let class = match tool {
         // Public driver/OS metadata with no user-content payload.
         "get_screen_size"
@@ -947,6 +948,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         // External/file side effects or generic compound action surfaces.
         "get_desktop_state"
         | "get_window_state"
+        | "locate"
         | "kill_app"
         | "stop_recording"
         | "replay_trajectory"
@@ -1145,14 +1147,15 @@ pub fn authorize_tool_call_with_context(
     args: &Value,
     context: &crate::session_authorization::EffectiveAuthorizationContext,
 ) -> Result<RiskAssessment, crate::policy::AuthorizationError> {
-    let tool = crate::tool::renamed_tool(tool).unwrap_or(tool);
+    let requested = crate::tool::renamed_tool(tool).unwrap_or(tool);
+    let tool = crate::grounding::native_tool(requested);
     enforce_hard_invariants(tool, args)?;
     if context.is_expired() {
         return Err(crate::policy::AuthorizationError::Denied(
             "authorization context expired".to_owned(),
         ));
     }
-    crate::policy::authorize_tool_call(tool, args)?;
+    crate::policy::authorize_tool_call(requested, args)?;
     let risk = classify_tool_call(tool, args);
     if risk.class == RiskClass::Unclassified {
         return Err(crate::policy::AuthorizationError::Denied(format!(
@@ -1169,7 +1172,7 @@ pub fn authorize_tool_call_with_context(
         manifest
             .validate_for_mode(mode)
             .map_err(crate::policy::AuthorizationError::Denied)?;
-        match manifest.decision(tool) {
+        match manifest.decision(requested) {
             crate::session_manifest::ManifestDecision::Allow => manifest
                 .authorize_call(tool, args)
                 .map_err(crate::policy::AuthorizationError::Denied)?,
@@ -1201,6 +1204,7 @@ fn enforce_hard_invariants(
     let process_targeting_tool = matches!(
         tool,
         "click"
+            | "move_cursor"
             | "double_click"
             | "right_click"
             | "drag"

@@ -81,6 +81,7 @@ fn def() -> &'static ToolDef {
                     "description": "Default \"window\". \"desktop\" with no pid/window_id double-clicks at desktop screenshot coordinates."
                 },
                 "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema(),
+                "capture_id": {"type":"string"},
                 "capture_after": super::click::settle::capture_after_schema()
             },
             "additionalProperties": false

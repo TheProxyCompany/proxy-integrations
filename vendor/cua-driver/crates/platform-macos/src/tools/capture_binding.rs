@@ -5,10 +5,11 @@
 
 use cua_driver_core::{
     capture_runtime::{
-        CaptureActionRequest, CaptureIdParseError, CapturePublication, CaptureService,
-        CaptureTarget, EncodedScreenshotDimensions, NativeActionDimensions,
+        CaptureActionRequest, CaptureBinding, CaptureId, CaptureIdParseError, CapturePublication,
+        CaptureService, CaptureTarget, EncodedScreenshotDimensions, NativeActionDimensions,
         ScreenshotToActionTransform,
     },
+    grounding::{GroundingFrame, GroundingImage},
     protocol::ToolResult,
 };
 use std::collections::{HashMap, VecDeque};
@@ -276,6 +277,7 @@ impl MacCaptureBindings {
             canvas_native_dimensions,
             native_action_dimensions,
         )
+        .map(|(id, _)| id.to_string())
     }
 
     pub(super) fn publish_desktop(
@@ -293,6 +295,49 @@ impl MacCaptureBindings {
             native_dimensions,
             native_dimensions,
         )
+        .map(|(id, _)| id.to_string())
+    }
+
+    pub(super) fn grounding_image(
+        &self,
+        args: &serde_json::Value,
+        frame: GroundingFrame,
+        png: Vec<u8>,
+        publish_action: bool,
+    ) -> Result<GroundingImage, ToolResult> {
+        let [width, height] = frame.canvas;
+        if !publish_action {
+            self.service
+                .binding_from_args(args)
+                .map_err(|error| capture_error("capture_binding_failed", error))?;
+            EncodedScreenshotDimensions::new(width, height)
+                .and_then(|dimensions| self.service.validate_observation(&png, dimensions))
+                .map_err(|error| capture_error("capture_observation_failed", error))?;
+            return Ok(GroundingImage::Observation(png));
+        }
+        let target = CaptureTarget::Window {
+            pid: frame
+                .pid
+                .try_into()
+                .map_err(|_| capture_error("invalid_target", "pid is negative"))?,
+            window_id: frame.window_id.into(),
+        };
+        let (id, binding) = self.publish(
+            args,
+            target,
+            png,
+            (width, height),
+            (width, height),
+            frame.native.into(),
+        )?;
+        let capture = self
+            .service
+            .read_for_perception(id, &binding)
+            .map_err(|error| capture_error("capture_unavailable", error))?;
+        Ok(GroundingImage::Action {
+            id: id.to_string(),
+            png: capture.png_bytes(),
+        })
     }
 
     fn publish(
@@ -303,7 +348,7 @@ impl MacCaptureBindings {
         encoded_dimensions: (u32, u32),
         transform_native_dimensions: (u32, u32),
         native_dimensions: (u32, u32),
-    ) -> Result<String, ToolResult> {
+    ) -> Result<(CaptureId, CaptureBinding), ToolResult> {
         let binding = self
             .service
             .binding_from_args(args)
@@ -325,13 +370,12 @@ impl MacCaptureBindings {
                 session_id: Arc::<str>::from(binding.session_id()),
                 session_generation: binding.session_generation(),
             })
-            .map(|capture_id| capture_id.to_string())
             .map_err(|error| capture_error("capture_publication_failed", error))?;
         self.encoded_dims
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(capture_id.clone(), session_id_owned, encoded_dimensions);
-        Ok(capture_id)
+            .insert(capture_id.to_string(), session_id_owned, encoded_dimensions);
+        Ok((capture_id, binding))
     }
 
     pub(super) fn admit_window_click(
@@ -348,6 +392,13 @@ impl MacCaptureBindings {
                 .map_err(|_| capture_error("invalid_target", "pid is negative"))?,
             window_id: u64::from(window_id),
         };
+        if let Ok(frame) = cua_driver_core::grounding::ACTION_FRAME.try_with(|frame| *frame) {
+            super::px_frame::check_grounded_window(frame, pid, window_id)?;
+            let [width, height] = frame.native;
+            let dimensions = NativeActionDimensions::new(width, height)
+                .map_err(|error| capture_error("capture_target_mismatch", error))?;
+            return self.admit_with_live_dimensions(capture_id, args, target, dimensions, x, y);
+        }
         self.admit(capture_id, args, target, x, y)
     }
 
@@ -593,6 +644,67 @@ mod tests {
         assert_eq!(
             error.structured_content.unwrap()["code"],
             "capture_publication_failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn observing_an_extended_popup_preserves_the_action_and_its_pixel() {
+        use cua_driver_core::grounding::{candidates, CursorPoint, ACTION_FRAME};
+        let bindings = MacCaptureBindings::new(Arc::new(CaptureService::default()));
+        let session = args("popup");
+        let frame = GroundingFrame {
+            pid: 17,
+            window_id: 42,
+            bounds: [30.0, 60.0, 500.0, 10.0],
+            native: [1000, 20],
+            canvas: [1200, 20],
+            scale: 2.0,
+        };
+        let image = png(1200, 20);
+        let GroundingImage::Action { id, .. } = bindings
+            .grounding_image(&session, frame, image.clone(), true)
+            .unwrap()
+        else {
+            panic!("missing action capture")
+        };
+        for _ in 0..64 {
+            assert!(matches!(
+                bindings
+                    .grounding_image(&session, frame, image.clone(), false)
+                    .unwrap(),
+                GroundingImage::Observation(_)
+            ));
+        }
+        assert_eq!(bindings.encoded_dims.lock().unwrap().entries.len(), 1);
+        let full = [1199.0, 19.0];
+        for fraction in [0.75, 0.95] {
+            let found =
+                candidates(&[[fraction, 0.5]], [0.0, 0.0, full[0], full[1]], full).unwrap()[0];
+            let pixels = CursorPoint::Normalized(found).pixels(frame).unwrap();
+            assert!((pixels[0] - fraction * 1199.0).abs() < 1e-9);
+            ACTION_FRAME
+                .scope(frame, async {
+                    let mapped = super::super::px_frame::resolve_or_refuse(42).await.unwrap();
+                    let parked = mapped.parked(17, 42, pixels).await.unwrap();
+                    assert_eq!(CursorPoint::Parked(parked).pixels(frame).unwrap(), pixels);
+                    assert!(CursorPoint::Parked(parked)
+                        .pixels(GroundingFrame {
+                            canvas: frame.native,
+                            ..frame
+                        })
+                        .is_err());
+                    assert_eq!(
+                        mapped.to_screen(pixels[0], pixels[1]).0,
+                        30.0 + pixels[0] / 2.0
+                    );
+                })
+                .await;
+        }
+        let admit = || admit_window(&bindings, &id, &session, (17, 42), 1139.05, 9.5, (1000, 20));
+        assert_eq!(admit().unwrap(), (1139.05, 9.5));
+        assert_eq!(
+            admit().unwrap_err().structured_content.unwrap()["code"],
+            "capture_not_found"
         );
     }
 

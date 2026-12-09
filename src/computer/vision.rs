@@ -8,9 +8,9 @@ pub fn all_tools() -> Vec<ToolDefinition> {
             json!({"type":"object","properties":{},"additionalProperties":false}),
         ),
         (
-            "computer_point",
-            "Locate an object, button or unfilled form on the desktop. Returns coordinates for the captured image; does not click.",
-            json!({"type":"object","properties":{"object":{"type":"string","minLength":1,"maxLength":512}},"required":["object"],"additionalProperties":false}),
+            "locate",
+            "Find targets in one window image. Returns candidate [x,y] points in full-window units (0..1000), without clicking. Hover first to reveal controls.",
+            json!({"type":"object","properties":{"target":{"type":"string","minLength":1,"maxLength":512},"targets":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":512}},"region_norm":cua_driver_core::grounding::normalized_tuple(4),"pid":{"type":"integer","minimum":1},"window_id":{"type":"integer","minimum":1},"session":{"type":"string"}},"oneOf":[{"required":["target"]},{"required":["targets"]}],"additionalProperties":false}),
         ),
     ]
     .into_iter()

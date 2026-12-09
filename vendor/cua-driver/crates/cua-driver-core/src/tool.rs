@@ -1541,6 +1541,50 @@ impl ToolRegistry {
         self.invoke_in_process(name, args, true).await
     }
 
+    /// Run a read-only grounding helper (`get_agent_cursor_state` or
+    /// `get_window_state`) inside an active authorized dispatch without
+    /// requiring the caller's session manifest/policy to separately grant the
+    /// helper name or recording a phantom helper step.
+    pub async fn invoke_grounding_helper(&self, name: &str, mut args: Value) -> ToolResult {
+        if !matches!(name, "get_agent_cursor_state" | "get_window_state") {
+            return ToolResult::error(format!("Unsupported grounding helper: {name}"));
+        }
+        let Ok(context) = DISPATCH_AUTHORIZATION_CONTEXT.try_with(Arc::clone) else {
+            return self.invoke(name, args).await;
+        };
+        let mut evidence = DISPATCH_TRUSTED_INVOCATION_EVIDENCE
+            .try_with(Clone::clone)
+            .unwrap_or_default();
+        evidence.native_window_pixels = false;
+        crate::tool_args::sanitize_reserved_args(&mut args);
+        if let Some(bound_session) = context.public_session() {
+            let Some(arguments) = args.as_object_mut() else {
+                return permission_denied_result(
+                    "session-bound nested actions require an object argument".to_owned(),
+                );
+            };
+            if arguments
+                .get("session")
+                .and_then(Value::as_str)
+                .is_some_and(|session| session != bound_session)
+            {
+                return permission_denied_result(
+                    "nested action session does not match the bound authorization context"
+                        .to_owned(),
+                );
+            }
+            arguments.insert(
+                "session".to_owned(),
+                Value::String(bound_session.to_owned()),
+            );
+        }
+        let Some(tool) = self.tools.get(name) else {
+            return ToolResult::error(format!("Unknown tool: {name}"));
+        };
+        namespace_runtime_args(&mut args, context.as_ref(), &evidence);
+        tool.invoke(args).await
+    }
+
     async fn invoke_in_process(
         &self,
         name: &str,
@@ -1739,12 +1783,40 @@ impl ToolRegistry {
             );
         }
 
+        use crate::grounding::{Grounded, LOCATOR};
+        let locate = matches!(name, "locate" | "computer_point");
+        let mut grounding = None;
+        if let Some(locator) = LOCATOR
+            .try_with(Arc::clone)
+            .ok()
+            .filter(|_| locate || crate::grounding::pointer_tool(name))
+        {
+            match locator.prepare(self, name, &mut args).await {
+                Ok(Some(request)) if locate => {
+                    if let Err(error) = crate::authorization::authorize_tool_call_with_context(
+                        "locate", &args, context,
+                    ) {
+                        return permission_denied_result(error.to_string());
+                    }
+                    return match request.run(locator.as_ref(), self, &args, true).await {
+                        Ok(Grounded::Locations(result)) | Err(result) => result,
+                        Ok(Grounded::Point { .. }) => {
+                            ToolResult::error("locate did not return candidate points")
+                        }
+                    };
+                }
+                Ok(Some(request)) => grounding = Some((locator, request)),
+                Ok(None) => (),
+                Err(result) => return result,
+            }
+        }
         // Deprecated alias: `type_text_chars` → `type_text`.  Swift's
         // ToolRegistry.swift keeps the same alias (with stderr warning) for
         // backwards compatibility with hermes-agent builds that still emit
         // the old name.  Aliased name is intentionally not registered, so it
         // never appears in tools/list.
         let resolved_name: &str = match name {
+            "left_click" if LOCATOR.try_with(|_| ()).is_ok() => "click",
             "type_text_chars" => {
                 eprintln!("[cua-driver-rs] deprecated tool name 'type_text_chars' - use 'type_text' instead.");
                 "type_text"
@@ -1803,8 +1875,13 @@ impl ToolRegistry {
         // Transports may still reject earlier for defense in depth, but those
         // checks must remain side-effect free. Active consent/grant adapters
         // run only downstream of this boundary so a call cannot prompt twice.
+        let permission_name = if name == "left_click" {
+            name
+        } else {
+            resolved_name
+        };
         if let Err(error) =
-            crate::authorization::authorize_tool_call_with_context(resolved_name, &args, context)
+            crate::authorization::authorize_tool_call_with_context(permission_name, &args, context)
         {
             return permission_denied_result(error.to_string());
         }
@@ -2045,7 +2122,6 @@ impl ToolRegistry {
             args = public_args.clone();
             namespace_runtime_args(&mut args, context, evidence);
         }
-        let recording_args = recording_args_for(resolved_name, &public_args);
         if has_adapter("desktop_input")
             && (!runtime_proves_driver_owned || context.capability_manifest().is_some())
         {
@@ -2235,6 +2311,47 @@ impl ToolRegistry {
                 None
             };
 
+        let mut action_frame = None;
+        if let Some((locator, request)) = grounding {
+            match request
+                .run(locator.as_ref(), self, &public_args, false)
+                .await
+            {
+                Ok(Grounded::Point {
+                    capture,
+                    frame,
+                    pixels: [x, y],
+                }) => {
+                    action_frame = Some(frame);
+                    public_args["capture_id"] = capture.into();
+                    public_args["x"] = x.into();
+                    public_args["y"] = y.into();
+                }
+                Ok(Grounded::Locations(_)) => {
+                    return ToolResult::error("Pointer action needs exactly one point")
+                }
+                Err(result) => return result,
+            }
+            if context.is_revoked()
+                || crate::session::is_runtime_scope_suspended(&context.runtime_scope_key())
+            {
+                return permission_denied_result(
+                    "Authorization changed during window grounding".into(),
+                );
+            }
+            if let Err(error) = crate::authorization::authorize_tool_call_with_context(
+                permission_name,
+                &public_args,
+                context,
+            ) {
+                return permission_denied_result(error.to_string());
+            }
+            for key in ["capture_id", "x", "y"] {
+                args[key] = public_args[key].clone();
+            }
+        }
+        let recording_args = recording_args_for(resolved_name, &public_args);
+
         // Capture start time for recording timestamps only after validation.
         let launch_snapshot = if resolved_name == "launch_app" {
             self.snapshot_running_pids().await
@@ -2319,11 +2436,14 @@ impl ToolRegistry {
         // back to the uncapped capture before any platform interprets them.
         crate::desktop_capture_scale::map_desktop_args(&mut args);
         crate::tool_activity::note_tool_activity();
-        let mut result = crate::recording::scope_dispatch_click_capture(
+        let dispatch = crate::recording::scope_dispatch_click_capture(
             pending_turn.as_ref(),
             tool.invoke(args.clone()),
-        )
-        .await;
+        );
+        let mut result = match action_frame {
+            Some(frame) => crate::grounding::ACTION_FRAME.scope(frame, dispatch).await,
+            None => dispatch.await,
+        };
         match resolved_name {
             "get_desktop_state" if result.is_error != Some(true) => {
                 crate::desktop_capture_scale::record_desktop_state(

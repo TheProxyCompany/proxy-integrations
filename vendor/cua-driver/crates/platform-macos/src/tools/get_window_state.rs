@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use cua_driver_core::{
+    grounding::{GroundingFrame, CAPTURE},
     protocol::{Content, ToolResult},
     tool::{Tool, ToolDef},
 };
@@ -449,7 +450,8 @@ impl Tool for GetWindowStateTool {
             Some(handle) => Some(handle.await.unwrap_or_else(|e| Err(anyhow::anyhow!(e)))),
             None => None,
         };
-        let screenshot = if should_capture {
+        let grounding_capture = CAPTURE.try_with(|slot| slot.borrow().publish_action).ok();
+        let mut screenshot = if should_capture {
             let out_file = screenshot_out_file.clone();
             let res = tokio::task::spawn_blocking(move || -> Result<
                 (
@@ -479,6 +481,21 @@ impl Tool for GetWindowStateTool {
                     &bounds,
                     || crate::capture::screenshot_window_bytes(window_id),
                 )?;
+                if grounding_capture.is_some() {
+                    let raw = super::popup_composite::composite_owned_popups(pid, window_id, &bounds, scale, raw);
+                    let (comp_w, comp_h) = crate::capture::png_dimensions(&raw).map_err(|error| super::px_frame::PxFrameError::CaptureUnavailable { window_id, reason: error.to_string() })?;
+                    return Ok((
+                        raw,
+                        None,
+                        comp_w,
+                        comp_h,
+                        comp_w,
+                        comp_h,
+                        (orig_w, orig_h),
+                        bounds,
+                        scale,
+                    ));
+                }
                 let raw_rgba = decode_png_rgba8(&raw).map_err(|e| {
                     super::px_frame::PxFrameError::CaptureUnavailable {
                         window_id,
@@ -548,6 +565,29 @@ impl Tool for GetWindowStateTool {
             }).await;
             match res {
                 Ok(Ok((encoded, file_path, w, h, comp_w, comp_h, orig_dims, bounds, scale))) => {
+                    if let Some(publish_action) = grounding_capture {
+                        let frame = GroundingFrame {
+                            pid,
+                            window_id,
+                            bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
+                            native: orig_dims.into(),
+                            canvas: [comp_w, comp_h],
+                            scale,
+                        };
+                        return match self.state.capture_bindings.grounding_image(
+                            &args,
+                            frame,
+                            encoded,
+                            publish_action,
+                        ) {
+                            Ok(image) => {
+                                CAPTURE
+                                    .with(|slot| slot.borrow_mut().capture = Some((frame, image)));
+                                ToolResult::text("Window captured.")
+                            }
+                            Err(error) => error,
+                        };
+                    }
                     if !observation_only {
                         screenshot_resize_scale = Some(comp_w as f64 / w as f64);
                         self.state
@@ -567,6 +607,9 @@ impl Tool for GetWindowStateTool {
                     ))
                 }
                 Ok(Err(e)) => {
+                    if grounding_capture.is_some() {
+                        return super::px_frame::refusal(&e);
+                    }
                     tracing::warn!(
                         "Screenshot frame could not be verified for window {window_id}: {e:?}"
                     );
@@ -719,22 +762,21 @@ impl Tool for GetWindowStateTool {
                 })
                 .unzip(),
         };
-        let capture_id = match (snapshot_id, screenshot.as_ref()) {
-            (
-                Some(_),
-                Some((encoded, _, width, height, comp_width, comp_height, orig_dims, _, _)),
-            ) => match self.state.capture_bindings.publish_window_canvas(
-                &args,
-                pid,
-                window_id,
-                encoded.clone(),
-                (*width, *height),
-                (*comp_width, *comp_height),
-                *orig_dims,
-            ) {
-                Ok(capture_id) => Some(capture_id),
-                Err(error) => return error,
-            },
+        let capture_id = match (snapshot_id.is_some(), screenshot.as_mut()) {
+            (true, Some((encoded, _, width, height, comp_width, comp_height, orig_dims, _, _))) => {
+                match self.state.capture_bindings.publish_window_canvas(
+                    &args,
+                    pid,
+                    window_id,
+                    std::mem::take(encoded),
+                    (*width, *height),
+                    (*comp_width, *comp_height),
+                    *orig_dims,
+                ) {
+                    Ok(capture_id) => Some(capture_id),
+                    Err(error) => return error,
+                }
+            }
             _ => None,
         };
         let elements_px_scale = screenshot.as_ref().and_then(
