@@ -354,6 +354,12 @@ pub(super) async fn prepare(
     let references = unfolded(&["references", "parent_message_id"])?;
     let in_reply_to = if internet_message_id.is_some() {
         internet_message_id.clone()
+    } else if provider == "proxy.ing" {
+        unfolded(&["message_id", "provider_message_id"])?.filter(|value| {
+            !value.starts_with("internal:")
+                && !value.starts_with("mail-")
+                && value.contains('@')
+        })
     } else {
         let fallback = unfolded(&["message_id", "provider_message_id"])?
             .filter(|value| !value.starts_with("internal:"));
