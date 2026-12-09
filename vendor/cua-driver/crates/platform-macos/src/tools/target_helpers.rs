@@ -351,15 +351,13 @@ pub fn resolve_single_window_for_pid(pid: i32) -> Option<u32> {
     })
 }
 
-/// Resolve an element's center into window-local screenshot pixels `(x, y)` for `(pid, wid)`.
-pub async fn element_window_screenshot_xy(
+/// Resolve an element's center into native window capture pixels `(native_x, native_y)`
+/// together with the verified [`crate::tools::px_frame::WindowPxFrame`] for `wid`.
+pub async fn element_window_native_xy(
     tool: &str,
-    state: &ToolState,
-    args: &Value,
-    pid: i32,
     wid: u32,
     element: RetainedElement,
-) -> Result<(f64, f64), ToolResult> {
+) -> Result<((f64, f64), crate::tools::px_frame::WindowPxFrame), ToolResult> {
     let center = tokio::task::spawn_blocking(move || unsafe {
         crate::ax::bindings::element_screen_center(element.as_ptr() as AXUIElementRef)
     })
@@ -373,9 +371,22 @@ pub async fn element_window_screenshot_xy(
         .with_structured(serde_json::json!({ "code": "element_not_found" }))
     })?;
     let frame = crate::tools::px_frame::resolve_or_refuse(wid).await?;
-    let ratio = crate::tools::screenshot_scale(state, args, pid, Some(wid)).unwrap_or(1.0);
     let native_x = (center.0 - frame.bounds.x) * frame.scale;
     let native_y = (center.1 - frame.bounds.y) * frame.scale;
+    Ok(((native_x, native_y), frame))
+}
+
+/// Resolve an element's center into window-local screenshot pixels `(x, y)` for `(pid, wid)`.
+pub async fn element_window_screenshot_xy(
+    tool: &str,
+    state: &ToolState,
+    args: &Value,
+    pid: i32,
+    wid: u32,
+    element: RetainedElement,
+) -> Result<(f64, f64), ToolResult> {
+    let ((native_x, native_y), _) = element_window_native_xy(tool, wid, element).await?;
+    let ratio = crate::tools::screenshot_scale(state, args, pid, Some(wid)).unwrap_or(1.0);
     let shot_x = if ratio > 0.0 {
         native_x / ratio
     } else {

@@ -34,25 +34,6 @@ fn invalid() -> ToolResult {
     )
 }
 
-fn field<T: serde::de::DeserializeOwned>(
-    args: &Value,
-    name: &str,
-) -> Result<Option<T>, ToolResult> {
-    args.get(name)
-        .map(T::deserialize)
-        .transpose()
-        .map_err(|_| invalid())
-}
-
-fn target_text(value: &Value) -> Result<String, ToolResult> {
-    value
-        .as_str()
-        .map(str::trim)
-        .filter(|text| !text.is_empty() && text.chars().take(513).count() <= 512)
-        .map(str::to_owned)
-        .ok_or_else(invalid)
-}
-
 fn distinct_targets(targets: &[String]) -> (Vec<String>, Vec<usize>) {
     let mut unique = Vec::new();
     let order = targets
@@ -111,108 +92,45 @@ fn window(_: Option<i32>, _: Option<u32>) -> Result<(i32, u32), ToolResult> {
 
 #[async_trait]
 impl WindowLocator for Locator {
-    async fn prepare(
+    async fn resolve(
         &self,
         registry: &ToolRegistry,
-        name: &str,
-        args: &mut Value,
-    ) -> Result<Option<WindowGrounding>, ToolResult> {
-        let fields = args.as_object().ok_or_else(invalid)?;
-        let locate = matches!(name, "locate" | "computer_point");
-        let has = |keys: &[&str]| keys.iter().any(|key| fields.contains_key(*key));
-        let legacy = has(&[
-            "scope",
-            "x",
-            "y",
-            "x_norm",
-            "y_norm",
-            "from_zoom",
-            "capture_id",
-            "debug_image_out",
-        ]) || args["target"].is_object();
-        let semantic = has(&[
-            "element_token",
-            "match_label",
-            "match_role",
-            "element_index",
-        ]);
-        let language = args["target"].is_string() || has(&["targets", "region_norm", "object"]);
-        if name == "left_click" && has(&["count", "button"]) {
-            return Err(invalid());
-        }
-        if !locate && (legacy || semantic) {
-            return if language || has(&["coordinate"]) || (name == "left_click" && legacy) {
-                Err(invalid())
-            } else {
-                Ok(None)
-            };
-        }
-        if fields.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "pid" | "window_id" | "session" | "target" | "region_norm"
-            ) && !(key == "object" && name == "computer_point")
-                && !(key == "targets" && locate)
-                && !(key == "coordinate" && name == "move_cursor")
-                && !(!locate
-                    && matches!(
-                        key.as_str(),
-                        "delivery_mode" | "modifier" | "capture_after" | "post_action_wait"
-                    ))
-        }) {
-            return Err(invalid());
-        }
-        let coordinate = field::<[f64; 2]>(args, "coordinate")?;
-        let targets = match (
-            args.get("target").or(args.get("object")),
-            args.get("targets"),
-        ) {
-            (Some(value), None) if !has(&["object"]) || !has(&["target"]) => {
-                vec![target_text(value)?]
-            }
-            (None, Some(Value::Array(values))) if locate && (1..=16).contains(&values.len()) => {
-                values
-                    .iter()
-                    .map(target_text)
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-            (None, None) if !locate => Vec::new(),
-            _ => return Err(invalid()),
-        };
-        let region = field::<[f64; 4]>(args, "region_norm")?;
-        if coordinate
-            .iter()
-            .flatten()
-            .chain(region.iter().flatten())
-            .any(|number| !(0.0..=1000.0).contains(number))
-            || region.is_some_and(|bounds| {
-                targets.is_empty() || bounds[0] >= bounds[2] || bounds[1] >= bounds[3]
-            })
-            || (coordinate.is_some() && !targets.is_empty())
-            || (name == "move_cursor" && coordinate.is_none() && targets.is_empty())
-        {
-            return Err(invalid());
-        }
+        request: WindowGrounding,
+        args: &Value,
+        locate: bool,
+    ) -> Result<Grounded, ToolResult> {
+        let WindowGrounding {
+            targets,
+            region,
+            mut point,
+            mut pid,
+            window_id: mut id,
+        } = request;
         if !targets.is_empty() && self.agent.is_none() {
             return Err(ToolResult::error(
                 "Window vision requires an authenticated agent",
             ));
         }
-        let mut pid = field::<i32>(args, "pid")?;
-        let mut id = field::<u32>(args, "window_id")?;
-        if pid.is_some_and(|pid| pid <= 0) || id == Some(0) {
-            return Err(invalid());
-        }
-        let mut point = coordinate.map(CursorPoint::Normalized);
         if (pid.is_none() && id.is_none()) || (point.is_none() && targets.is_empty()) {
-            let parked = PARKED.scope(RefCell::new(None), async {
-                let session = args.get("session").map_or_else(|| json!({}), |label| json!({"session":label}));
-                let state = registry
-                    .invoke_grounding_helper("get_agent_cursor_state", session)
-                    .await;
-                if state.is_error == Some(true) { return Err(state); }
-                PARKED.with(|slot| slot.take()).ok_or_else(|| failure("cursor_not_parked", "Pass a window and target, an accessibility element, or call move_cursor first."))
-            }).await?;
+            let parked = PARKED
+                .scope(RefCell::new(None), async {
+                    let session = args
+                        .get("session")
+                        .map_or_else(|| json!({}), |label| json!({"session":label}));
+                    let state = registry
+                        .invoke_grounding_helper("get_agent_cursor_state", session)
+                        .await;
+                    if state.is_error == Some(true) {
+                        return Err(state);
+                    }
+                    PARKED.with(|slot| slot.take()).ok_or_else(|| {
+                        failure(
+                            "cursor_not_parked",
+                            "Pass a window and target, an accessibility element, or call move_cursor first.",
+                        )
+                    })
+                })
+                .await?;
             if pid.is_some_and(|pid| pid != parked.frame.pid)
                 || id.is_some_and(|id| id != parked.frame.window_id)
             {
@@ -227,31 +145,6 @@ impl WindowLocator for Locator {
             }
         }
         let (pid, id) = window(pid, id)?;
-        for key in ["target", "targets", "object", "coordinate", "region_norm"] {
-            args.as_object_mut().unwrap().remove(key);
-        }
-        args["pid"] = json!(pid);
-        args["window_id"] = json!(id);
-        Ok(Some(WindowGrounding {
-            targets,
-            region,
-            point,
-        }))
-    }
-
-    async fn resolve(
-        &self,
-        registry: &ToolRegistry,
-        request: WindowGrounding,
-        args: &Value,
-        locate: bool,
-    ) -> Result<Grounded, ToolResult> {
-        let WindowGrounding {
-            targets,
-            region,
-            mut point,
-        } = request;
-        let (pid, id) = (&args["pid"], &args["window_id"]);
         let mut read = json!({"pid":pid,"window_id":id});
         if let Some(session) = args.get("session") {
             read["session"] = session.clone();
@@ -286,9 +179,7 @@ impl WindowLocator for Locator {
                     })
             })
             .await?;
-        if pid.as_i64() != Some(i64::from(frame.pid))
-            || id.as_u64() != Some(u64::from(frame.window_id))
-        {
+        if (pid, id) != (frame.pid, frame.window_id) {
             return Err(failure(
                 "capture_target_mismatch",
                 "The captured window differs from the target.",
@@ -354,9 +245,13 @@ mod tests {
 
     #[test]
     fn repeated_prompts_share_a_request_but_never_resolve_ambiguity() {
-        let prompts =
-            ["Save", " Cancel ", "Save ", "Cancel"].map(|text| target_text(&json!(text)).unwrap());
-        let (unique, indices) = distinct_targets(&prompts);
+        let parsed = cua_driver_core::grounding::parse_grounding_selector(
+            "locate",
+            &json!({"targets":["Save", " Cancel ", "Save ", "Cancel"]}),
+        )
+        .unwrap()
+        .unwrap();
+        let (unique, indices) = distinct_targets(&parsed.targets);
         assert_eq!(unique, ["Save", "Cancel"]);
         assert_eq!(indices, [0, 1, 0, 1]);
         let points = [[0.0, 0.0], [500.0, 250.0]];

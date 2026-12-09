@@ -62,10 +62,11 @@ impl ComputerToolSurface {
                 if tool.name == "click" {
                     tool.name = "left_click".into();
                 }
-                tool.description = if tool.name == "move_cursor" {
-                    "Hover and park the session cursor in a window by target, accessibility element, or coordinate [x,y] (0..1000). Then locate or click a revealed control."
-                } else {
-                    "Click an accessibility element, a described target, or the session's parked cursor. Use region_norm to narrow a target after hovering."
+                tool.description = match tool.name.as_str() {
+                    "move_cursor" => "Hover and park the session cursor in a window by target, accessibility element, or coordinate [x,y] (0..1000). Then locate or click a revealed control.",
+                    "right_click" => "Open the context menu or right-click an accessibility element, a described target, or the session's parked cursor. Use region_norm to narrow a target after hovering.",
+                    "double_click" => "Double-click or open an accessibility element, a described target, or the session's parked cursor. Use region_norm to narrow a target after hovering.",
+                    _ => "Primary left-click an accessibility element, a described target, or the session's parked cursor. Use region_norm to narrow a target after hovering.",
                 }.into();
             }
         }

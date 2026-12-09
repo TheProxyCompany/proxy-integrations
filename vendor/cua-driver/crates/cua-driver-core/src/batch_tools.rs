@@ -2079,6 +2079,14 @@ fn validate_against_schema(
         .ok_or_else(|| format!("tool `{tool}` is not available on this platform"))?;
     let mut schema = crate::tool::advertised_runtime_input_schema(&def.name, &def.input_schema);
     if crate::grounding::pointer_tool(tool) && crate::grounding::LOCATOR.try_with(|_| ()).is_ok() {
+        crate::grounding::parse_grounding_selector(tool, args).map_err(|refusal| {
+            let detail = bounded_message(&refusal);
+            if detail.is_empty() {
+                "invalid grounding selector".to_owned()
+            } else {
+                format!("invalid arguments: {detail}")
+            }
+        })?;
         let grounded = crate::grounding::pointer_schema(tool, schema.clone());
         schema = if tool == "left_click" {
             grounded

@@ -88,6 +88,9 @@ impl Tool for MoveCursorTool {
     async fn invoke(&self, mut args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
 
+        let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
+        self.state.cursor_registry.clear_parked_window(&cursor_id);
+
         if args.get("capture_id").is_some()
             && (!args["pid"].is_number()
                 || !args["window_id"].is_number()
@@ -109,6 +112,8 @@ impl Tool for MoveCursorTool {
         }
 
         if args.opt_str("scope").as_deref() == Some("desktop") {
+            let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
+            self.state.cursor_registry.clear_parked_window(&cursor_id);
             let input = match parse_typed_projection::<MoveCursorInput>("move_cursor", &args) {
                 Ok(input) => input,
                 Err(result) => return result,
@@ -135,15 +140,18 @@ impl Tool for MoveCursorTool {
                 .map(|app| inactive_app_note(&app))
                 .unwrap_or_default();
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Moved the real desktop pointer to ({x:.1}, {y:.1}).{note}"
-                ))
-                .with_structured(serde_json::json!({
-                    "scope": "desktop",
-                    "x": x,
-                    "y": y,
-                    "effect": "unverifiable"
-                })),
+                Ok(Ok(())) => {
+                    self.state.cursor_registry.update_position(&cursor_id, x, y);
+                    ToolResult::text(format!(
+                        "Moved the real desktop pointer to ({x:.1}, {y:.1}).{note}"
+                    ))
+                    .with_structured(serde_json::json!({
+                        "scope": "desktop",
+                        "x": x,
+                        "y": y,
+                        "effect": "unverifiable"
+                    }))
+                }
                 Ok(Err(error)) => {
                     ToolResult::error(format!("desktop pointer move failed: {error}"))
                 }
@@ -153,6 +161,8 @@ impl Tool for MoveCursorTool {
         let (match_label, match_role, has_semantic_selector) =
             super::click::target_helpers::extract_semantic_selector(&args);
         if args.get("element_token").is_some_and(|v| !v.is_null()) || has_semantic_selector {
+            let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
+            self.state.cursor_registry.clear_parked_window(&cursor_id);
             let pid = match super::target_pid(&self.state, &args) {
                 Ok(v) => v,
                 Err(e) => return e,
@@ -206,24 +216,28 @@ impl Tool for MoveCursorTool {
                 )
                 .with_structured(serde_json::json!({ "code": "window_id_required" }));
             };
-            let (sx, sy) = match super::click::target_helpers::element_window_screenshot_xy(
-                "move_cursor",
-                &self.state,
-                &args,
-                pid,
-                wid,
-                element,
-            )
-            .await
-            {
-                Ok(pt) => pt,
-                Err(refusal) => return refusal,
-            };
-            if let Some(obj) = args.as_object_mut() {
-                obj.insert("x".into(), serde_json::json!(sx));
-                obj.insert("y".into(), serde_json::json!(sy));
-            }
-            return self.move_over_window(&args, pid, wid).await;
+            let ((native_x, native_y), frame) =
+                match super::click::target_helpers::element_window_native_xy(
+                    "move_cursor",
+                    wid,
+                    element,
+                )
+                .await
+                {
+                    Ok(pt) => pt,
+                    Err(refusal) => return refusal,
+                };
+            let (_, _, local_x, local_y) = frame.to_screen(native_x, native_y);
+            return self
+                .move_over_window_native(
+                    &args,
+                    pid,
+                    wid,
+                    (native_x, native_y),
+                    (local_x, local_y),
+                    frame,
+                )
+                .await;
         }
         if args.opt_i64("pid").is_some() && args.opt_u64("window_id").is_none() {
             super::default_window_for_pid(&mut args);
@@ -231,6 +245,8 @@ impl Tool for MoveCursorTool {
         if let (Some(pid), Some(wid)) = (args.opt_i64("pid"), args.opt_u64("window_id")) {
             return self.move_over_window(&args, pid as i32, wid as u32).await;
         }
+        let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
+        self.state.cursor_registry.clear_parked_window(&cursor_id);
         if !self.state.cursor_overlay_available {
             return super::cursor_overlay_unavailable();
         }
@@ -242,7 +258,6 @@ impl Tool for MoveCursorTool {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
 
         self.state.cursor_registry.update_position(&cursor_id, x, y);
         // Drive the DRAWN cursor via the same path as click's animation. A raw
@@ -261,6 +276,8 @@ impl Tool for MoveCursorTool {
 impl MoveCursorTool {
     async fn move_over_window(&self, args: &Value, pid: i32, wid: u32) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        let cursor_id = super::cursor_tools::resolve_cursor_key(args);
+        self.state.cursor_registry.clear_parked_window(&cursor_id);
         if !self.state.cursor_overlay_available {
             return super::cursor_overlay_unavailable();
         }
@@ -284,6 +301,24 @@ impl MoveCursorTool {
             Ok(frame) => frame,
             Err(refusal) => return refusal,
         };
+        self.move_over_window_native(args, pid, wid, (native_x, native_y), (x, y), frame)
+            .await
+    }
+
+    async fn move_over_window_native(
+        &self,
+        args: &Value,
+        pid: i32,
+        wid: u32,
+        (native_x, native_y): (f64, f64),
+        (display_x, display_y): (f64, f64),
+        frame: super::px_frame::WindowPxFrame,
+    ) -> ToolResult {
+        let cursor_id = super::cursor_tools::resolve_cursor_key(args);
+        self.state.cursor_registry.clear_parked_window(&cursor_id);
+        if !self.state.cursor_overlay_available {
+            return super::cursor_overlay_unavailable();
+        }
         let (screen_x, screen_y, local_x, local_y) = frame.to_screen(native_x, native_y);
         if !frame.contains_or_owned_popup(pid, wid, screen_x, screen_y) {
             return ToolResult::error(format!(
@@ -293,7 +328,6 @@ impl MoveCursorTool {
                 frame.bounds.width, frame.bounds.height
             ));
         }
-        let cursor_id = super::cursor_tools::resolve_cursor_key(args);
         let lease = match super::gate_background_window_action(
             pid,
             wid,
@@ -342,7 +376,7 @@ impl MoveCursorTool {
         super::click::noop_guard::clear_pixels(args);
         if crate::apps::frontmost_pid() == Some(pid) {
             return ToolResult::text(format!(
-                "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
+                "Agent cursor '{cursor_id}' moved over window {wid} at ({display_x:.0}, {display_y:.0}); the real \
                  pointer did not move."
             ))
             .with_structured(serde_json::json!({
@@ -376,7 +410,16 @@ impl MoveCursorTool {
             };
             let revealed = reveal.revealed_new_controls();
             if !revealed && chromium {
-                return browser_hover_result(&cursor_id, pid, wid, x, y, screen_x, screen_y, route);
+                return browser_hover_result(
+                    &cursor_id,
+                    pid,
+                    wid,
+                    display_x,
+                    display_y,
+                    screen_x,
+                    screen_y,
+                    route,
+                );
             }
             let outcome = if revealed {
                 format!(
@@ -395,7 +438,7 @@ impl MoveCursorTool {
                 )
             };
             return ToolResult::text(format!(
-                "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). {outcome}"
+                "Agent cursor '{cursor_id}' moved over window {wid} at ({display_x:.0}, {display_y:.0}). {outcome}"
             ))
             .with_structured(serde_json::json!({
                 "scope": "window",
@@ -417,7 +460,7 @@ impl MoveCursorTool {
             if let Ok(reply) = crate::browser::ElectronJs::execute_main(&js, pid).await {
                 if crate::input::hover::electron_hover_delivered(&reply) {
                     return ToolResult::text(format!(
-                        "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). \
+                        "Agent cursor '{cursor_id}' moved over window {wid} at ({display_x:.0}, {display_y:.0}). \
                          Hovered the Electron page there with webContents.sendInputEvent, without \
                          the real pointer, focus or raise. Hover effects in the page update; \
                          native tooltips do not show."
@@ -435,10 +478,19 @@ impl MoveCursorTool {
             }
         }
         if chromium {
-            return browser_hover_result(&cursor_id, pid, wid, x, y, screen_x, screen_y, route);
+            return browser_hover_result(
+                &cursor_id,
+                pid,
+                wid,
+                display_x,
+                display_y,
+                screen_x,
+                screen_y,
+                route,
+            );
         }
         ToolResult::text(format!(
-            "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
+            "Agent cursor '{cursor_id}' moved over window {wid} at ({display_x:.0}, {display_y:.0}); the real \
              pointer did not move. Posted a window hover via {route}; its effect is unverified."
         ))
         .with_structured(serde_json::json!({

@@ -50,14 +50,16 @@ tokio::task_local! {
     pub static CAPTURE: RefCell<GroundingCapture>;
     pub static ACTION_FRAME: GroundingFrame;
     pub static PARKED: RefCell<Option<ParkedCursor>>;
+    pub static CLEAR_PARKED: bool;
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParkedCursor {
     pub frame: GroundingFrame,
     pub pixels: [f64; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CursorPoint {
     Normalized([f64; 2]),
     Parked(ParkedCursor),
@@ -79,10 +81,13 @@ impl CursorPoint {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct WindowGrounding {
     pub targets: Vec<String>,
     pub region: Option<[f64; 4]>,
     pub point: Option<CursorPoint>,
+    pub pid: Option<i32>,
+    pub window_id: Option<u32>,
 }
 
 pub enum Grounded {
@@ -116,13 +121,6 @@ impl WindowGrounding {
 
 #[async_trait]
 pub trait WindowLocator: Send + Sync {
-    async fn prepare(
-        &self,
-        registry: &ToolRegistry,
-        name: &str,
-        args: &mut Value,
-    ) -> Result<Option<WindowGrounding>, ToolResult>;
-
     async fn resolve(
         &self,
         registry: &ToolRegistry,
@@ -144,6 +142,134 @@ pub(crate) fn native_tool(name: &str) -> &str {
         "left_click" => "click",
         "computer_point" => "locate",
         other => other,
+    }
+}
+
+fn invalid_grounding() -> ToolResult {
+    ToolResult::error("Use one target selector and a valid window. Coordinates are in 0..1000.")
+        .with_structured(json!({"code":"invalid_arguments"}))
+}
+
+fn parse_field<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    name: &str,
+) -> Result<Option<T>, ToolResult> {
+    args.get(name)
+        .map(T::deserialize)
+        .transpose()
+        .map_err(|_| invalid_grounding())
+}
+
+fn parse_target_text(value: &Value) -> Result<String, ToolResult> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.chars().take(513).count() <= 512)
+        .map(str::to_owned)
+        .ok_or_else(invalid_grounding)
+}
+
+/// Pure, side-effect-free selector parser shared by direct dispatch and
+/// `run_steps` batch preflight. Never touches WindowServer, cursor state, or
+/// network services, and returns `Ok(None)` when a pointer call uses legacy or
+/// semantic accessibility arguments.
+pub fn parse_grounding_selector(
+    name: &str,
+    args: &Value,
+) -> Result<Option<WindowGrounding>, ToolResult> {
+    let fields = args.as_object().ok_or_else(invalid_grounding)?;
+    let locate = matches!(name, "locate" | "computer_point");
+    let has = |keys: &[&str]| keys.iter().any(|key| fields.contains_key(*key));
+    let legacy = has(&[
+        "scope",
+        "x",
+        "y",
+        "x_norm",
+        "y_norm",
+        "from_zoom",
+        "capture_id",
+        "debug_image_out",
+    ]) || args["target"].is_object();
+    let semantic = has(&[
+        "element_token",
+        "match_label",
+        "match_role",
+        "element_index",
+    ]);
+    let language = args["target"].is_string() || has(&["targets", "region_norm", "object"]);
+    if name == "left_click" && has(&["count", "button"]) {
+        return Err(invalid_grounding());
+    }
+    if !locate && (legacy || semantic) {
+        return if language || has(&["coordinate"]) || (name == "left_click" && legacy) {
+            Err(invalid_grounding())
+        } else {
+            Ok(None)
+        };
+    }
+    if fields.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "pid" | "window_id" | "session" | "target" | "region_norm"
+        ) && !(key == "object" && name == "computer_point")
+            && !(key == "targets" && locate)
+            && !(key == "coordinate" && name == "move_cursor")
+            && !(!locate
+                && matches!(
+                    key.as_str(),
+                    "delivery_mode" | "modifier" | "capture_after" | "post_action_wait"
+                ))
+    }) {
+        return Err(invalid_grounding());
+    }
+    let coordinate = parse_field::<[f64; 2]>(args, "coordinate")?;
+    let targets = match (
+        args.get("target").or(args.get("object")),
+        args.get("targets"),
+    ) {
+        (Some(value), None) if !has(&["object"]) || !has(&["target"]) => {
+            vec![parse_target_text(value)?]
+        }
+        (None, Some(Value::Array(values))) if locate && (1..=16).contains(&values.len()) => values
+            .iter()
+            .map(parse_target_text)
+            .collect::<Result<Vec<_>, _>>()?,
+        (None, None) if !locate => Vec::new(),
+        _ => return Err(invalid_grounding()),
+    };
+    let region = parse_field::<[f64; 4]>(args, "region_norm")?;
+    if coordinate
+        .iter()
+        .flatten()
+        .chain(region.iter().flatten())
+        .any(|number| !(0.0..=1000.0).contains(number))
+        || region.is_some_and(|bounds| {
+            targets.is_empty() || bounds[0] >= bounds[2] || bounds[1] >= bounds[3]
+        })
+        || (coordinate.is_some() && !targets.is_empty())
+        || (name == "move_cursor" && coordinate.is_none() && targets.is_empty())
+    {
+        return Err(invalid_grounding());
+    }
+    let pid = parse_field::<i32>(args, "pid")?;
+    let window_id = parse_field::<u32>(args, "window_id")?;
+    if pid.is_some_and(|pid| pid <= 0) || window_id == Some(0) {
+        return Err(invalid_grounding());
+    }
+    Ok(Some(WindowGrounding {
+        targets,
+        region,
+        point: coordinate.map(CursorPoint::Normalized),
+        pid,
+        window_id,
+    }))
+}
+
+pub fn strip_grounding_fields(args: &mut Value) {
+    if let Some(object) = args.as_object_mut() {
+        for key in ["target", "targets", "object", "coordinate", "region_norm"] {
+            object.remove(key);
+        }
     }
 }
 
@@ -175,6 +301,10 @@ pub fn pointer_schema(name: &str, mut schema: Value) -> Value {
     fields.insert("region_norm".into(), normalized_tuple(4));
     if name == "move_cursor" {
         fields.insert("coordinate".into(), normalized_tuple(2));
+        schema
+            .as_object_mut()
+            .unwrap()
+            .insert("not".into(), json!({"required":["target","coordinate"]}));
     }
     schema.as_object_mut().unwrap().remove("required");
     schema
@@ -208,21 +338,19 @@ pub fn candidates(
     [left, top, span_x, span_y]: [f64; 4],
     full: [f64; 2],
 ) -> Result<Vec<[f64; 2]>, ToolResult> {
+    let mut seen_pixels: Vec<[i64; 2]> = Vec::new();
     let mut mapped: Vec<[f64; 2]> = Vec::new();
     for &[x, y] in points {
         if ![x, y].iter().all(|value| (0.0..=1.0).contains(value)) {
             return Err(ToolResult::error("Vision returned an invalid point.")
                 .with_structured(json!({"code":"invalid_points"})));
         }
-        let coords = [
-            (left + x * span_x) * 1000.0 / full[0].max(1.0),
-            (top + y * span_y) * 1000.0 / full[1].max(1.0),
-        ];
-        if !mapped
-            .iter()
-            .any(|old| (old[0] - coords[0]).hypot(old[1] - coords[1]) <= 8.0)
-        {
-            mapped.push(coords);
+        let px = left + x * span_x;
+        let py = top + y * span_y;
+        let source_pixel = [px.round() as i64, py.round() as i64];
+        if !seen_pixels.contains(&source_pixel) {
+            seen_pixels.push(source_pixel);
+            mapped.push([px * 1000.0 / full[0].max(1.0), py * 1000.0 / full[1].max(1.0)]);
         }
     }
     Ok(mapped)
@@ -270,5 +398,17 @@ mod tests {
                 .len(),
             2
         );
+        // Distinct pixels (e.g. x=1000 vs x=1024 on a 3840x2160 canvas) stay separate.
+        let wide = [0.0, 0.0, 3839.0, 2159.0];
+        let nearby = candidates(
+            &[
+                [1000.0 / 3839.0, 500.0 / 2159.0],
+                [1024.0 / 3839.0, 500.0 / 2159.0],
+            ],
+            wide,
+            [3839.0, 2159.0],
+        )
+        .unwrap();
+        assert_eq!(nearby.len(), 2);
     }
 }

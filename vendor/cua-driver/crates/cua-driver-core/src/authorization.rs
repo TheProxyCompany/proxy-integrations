@@ -1220,6 +1220,7 @@ fn enforce_hard_invariants(
             | "move_window_to_space"
             | "get_accessibility_tree"
             | "get_window_state"
+            | "locate"
             | "verify_state"
             | "page"
             | "browser_prepare"
