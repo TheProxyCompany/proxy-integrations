@@ -2879,6 +2879,7 @@ dependencies = [
 [[package]]
 name = "proxy-node-server"
 version = "0.0.0"
+source = "git+https://github.com/TheProxyCompany/proxy-node-server?rev=1200fbbdfee602d24697dde9d35b53b1c000a0c7#1200fbbdfee602d24697dde9d35b53b1c000a0c7"
 dependencies = [
  "async-trait",
  "axum",
@@ -5235,27 +5236,3 @@ checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
 ]
-
-[[patch.unused]]
-name = "orchard-rs"
-version = "2026.6.2"
-
-[[patch.unused]]
-name = "proxy-harness"
-version = "0.0.1"
-
-[[patch.unused]]
-name = "trellis"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "pane"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "grand-central"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "proxy-party-engine"
-version = "0.1.0"
