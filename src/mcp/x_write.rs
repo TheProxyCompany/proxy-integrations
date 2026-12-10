@@ -17,11 +17,17 @@ const OPERATIONS: &[(&str, &str, &str)] = &[
 ];
 
 pub(super) fn operation(tool: &str) -> Option<&'static str> {
-    OPERATIONS.iter().find(|(name, _, _)| *name == tool).map(|x| x.1)
+    OPERATIONS
+        .iter()
+        .find(|(name, _, _)| *name == tool)
+        .map(|x| x.1)
 }
 
 pub fn label(operation: &str) -> Option<&'static str> {
-    OPERATIONS.iter().find(|(_, op, _)| *op == operation).map(|x| x.2)
+    OPERATIONS
+        .iter()
+        .find(|(_, op, _)| *op == operation)
+        .map(|x| x.2)
 }
 
 pub(super) fn definitions() -> impl Iterator<Item = ToolDefinition> {
@@ -62,19 +68,19 @@ pub(super) fn definitions() -> impl Iterator<Item = ToolDefinition> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Payload {
-    #[serde(skip_serializing_if="Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub participant_id: Option<String>,
-    #[serde(skip_serializing_if="Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    #[serde(skip_serializing_if="Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to_id: Option<String>,
-    #[serde(skip_serializing_if="Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_tweet_id: Option<String>,
-    #[serde(skip_serializing_if="Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub media_ids: Option<Vec<String>>,
-    #[serde(skip_serializing_if="Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub post_id: Option<String>,
-    #[serde(skip_serializing_if="Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target_user_id: Option<String>,
 }
 
@@ -93,50 +99,86 @@ impl Write {
         let fields = value.as_object().unwrap();
         let op = self.operation.as_str();
         let allowed: &[&str] = match op {
-            "post" => &["text","reply_to_id","quote_tweet_id","media_ids"],
-            "send_dm" => &["participant_id","text"],
+            "post" => &["text", "reply_to_id", "quote_tweet_id", "media_ids"],
+            "send_dm" => &["participant_id", "text"],
             "repost" | "bookmark" | "like" | "delete" => &["post_id"],
             "follow" | "unfollow" | "block" | "mute" => &["target_user_id"],
-            _ => return Err("Unknown X action".into())
+            _ => return Err("Unknown X action".into()),
         };
-        if !fields.contains_key(allowed[0]) || fields.keys().any(|key| !allowed.contains(&key.as_str())) {
+        if !fields.contains_key(allowed[0])
+            || fields.keys().any(|key| !allowed.contains(&key.as_str()))
+        {
             return Err("Invalid fields for this X action".into());
         }
-        let valid_id = |id: &Value| id.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()));
+        let valid_id = |id: &Value| {
+            id.as_str().is_some_and(|s| {
+                !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit())
+            })
+        };
         for (key, val) in fields {
-            if key=="text" { continue; }
-            let valid = if key=="media_ids" { val.as_array().is_some_and(|ids| (1..=4).contains(&ids.len()) && ids.iter().all(valid_id)) } else { valid_id(val) };
-            if !valid { return Err(format!("Invalid {key}")); }
+            if key == "text" {
+                continue;
+            }
+            let valid = if key == "media_ids" {
+                val.as_array()
+                    .is_some_and(|ids| (1..=4).contains(&ids.len()) && ids.iter().all(valid_id))
+            } else {
+                valid_id(val)
+            };
+            if !valid {
+                return Err(format!("Invalid {key}"));
+            }
         }
         let text = self.payload.text.as_deref().unwrap_or_default();
-        if matches!(op, "post" | "send_dm") && (text.trim().is_empty() || text.encode_utf16().count() > if op=="post" {25000} else {10000}) {
+        if matches!(op, "post" | "send_dm")
+            && (text.trim().is_empty()
+                || text.encode_utf16().count() > if op == "post" { 25000 } else { 10000 })
+        {
             return Err("Invalid X message text".into());
         }
         let has_url = |text: &str| {
             let lower = text.to_ascii_lowercase();
-            ["http://","https://"].iter().any(|prefix| lower.match_indices(prefix).any(|(i, _)| lower[i+prefix.len()..].chars().next().is_some_and(|c| !c.is_whitespace() && c!='\u{feff}')))
+            ["http://", "https://"].iter().any(|prefix| {
+                lower.match_indices(prefix).any(|(i, _)| {
+                    lower[i + prefix.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| !c.is_whitespace() && c != '\u{feff}')
+                })
+            })
         };
         Ok(match op {
-            "post" if has_url(text) => ("tweet.write","post.create_with_url","$0.23000"),
-            "post" => ("tweet.write","post.create","$0.01725"),
-            "send_dm" => ("dm.write","dm.create","$0.01725"),
-            "bookmark" => ("bookmark.write","bookmark.write","$0.00575"),
-            "delete" => ("tweet.write","interaction.delete","$0.01150"),
-            "unfollow" => ("follows.write","interaction.delete","$0.01150"),
-            "repost" => ("tweet.write","interaction.create","$0.01725"),
-            "like" => ("like.write","interaction.create","$0.01725"),
-            "follow" => ("follows.write","interaction.create","$0.01725"),
-            "block" => ("block.write","interaction.create","$0.01725"),
-            "mute" => ("mute.write","interaction.create","$0.01725"),
-            _ => unreachable!()
+            "post" if has_url(text) => ("tweet.write", "post.create_with_url", "$0.23000"),
+            "post" => ("tweet.write", "post.create", "$0.01725"),
+            "send_dm" => ("dm.write", "dm.create", "$0.01725"),
+            "bookmark" => ("bookmark.write", "bookmark.write", "$0.00575"),
+            "delete" => ("tweet.write", "interaction.delete", "$0.01150"),
+            "unfollow" => ("follows.write", "interaction.delete", "$0.01150"),
+            "repost" => ("tweet.write", "interaction.create", "$0.01725"),
+            "like" => ("like.write", "interaction.create", "$0.01725"),
+            "follow" => ("follows.write", "interaction.create", "$0.01725"),
+            "block" => ("block.write", "interaction.create", "$0.01725"),
+            "mute" => ("mute.write", "interaction.create", "$0.01725"),
+            _ => unreachable!(),
         })
     }
 
-    pub fn digest(&self) -> Result<String,String> {
+    pub fn digest(&self) -> Result<String, String> {
         #[derive(Serialize)]
-        struct Canonical<'a> { x_user_id: &'a str, operation: &'a str, sku: &'a str, payload: &'a Payload }
-        let (_,sku,_) = self.terms()?;
-        let bytes = serde_json::to_vec(&Canonical { x_user_id:&self.x_user_id, operation:&self.operation, sku, payload:&self.payload }).map_err(|e| e.to_string())?;
+        struct Canonical<'a> {
+            x_user_id: &'a str,
+            operation: &'a str,
+            sku: &'a str,
+            payload: &'a Payload,
+        }
+        let (_, sku, _) = self.terms()?;
+        let bytes = serde_json::to_vec(&Canonical {
+            x_user_id: &self.x_user_id,
+            operation: &self.operation,
+            sku,
+            payload: &self.payload,
+        })
+        .map_err(|e| e.to_string())?;
         Ok(hex::encode(Sha256::digest(bytes)))
     }
 }

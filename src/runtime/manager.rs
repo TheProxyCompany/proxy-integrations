@@ -511,26 +511,48 @@ impl<'a> IntegrationManager<'a> {
     }
 
     /// Called inside the host's immediate transaction, before contacting the gateway.
-    pub fn consume_x_oauth_state(&self, state: &str) -> Result<Option<OAuthPendingState>, IntegrationError> {
-        let raw: Option<String> = self.conn.query_row(
-            "SELECT oauth_state FROM integrations WHERE id=?1", [X_MCP_INTEGRATION_ID],
-            |row| row.get(0),
-        ).optional().map_err(|e| db_err("Read X authorization", e))?.flatten();
+    pub fn consume_x_oauth_state(
+        &self,
+        state: &str,
+    ) -> Result<Option<OAuthPendingState>, IntegrationError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT oauth_state FROM integrations WHERE id=?1",
+                [X_MCP_INTEGRATION_ID],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| db_err("Read X authorization", e))?
+            .flatten();
         let Some(raw) = raw else { return Ok(None) };
         let pending = super::decode_pending_state(&raw);
-        if pending.state != state { return Ok(None); }
-        let consumed = self.conn.execute(
-            "UPDATE integrations SET oauth_state=NULL WHERE id=?1 AND oauth_state=?2",
-            params![X_MCP_INTEGRATION_ID, raw],
-        ).map_err(|e| db_err("Consume X authorization", e))?;
-        Ok((consumed == 1 && pending.expires_at.is_none_or(|t| t > Utc::now().timestamp())).then_some(pending))
+        if pending.state != state {
+            return Ok(None);
+        }
+        let consumed = self
+            .conn
+            .execute(
+                "UPDATE integrations SET oauth_state=NULL WHERE id=?1 AND oauth_state=?2",
+                params![X_MCP_INTEGRATION_ID, raw],
+            )
+            .map_err(|e| db_err("Consume X authorization", e))?;
+        Ok((consumed == 1
+            && pending
+                .expires_at
+                .is_none_or(|t| t > Utc::now().timestamp()))
+        .then_some(pending))
     }
 
     pub fn find_pending_oauth_flow(
         &self,
         state: &str,
     ) -> Result<Option<(Integration, OAuthPendingState)>, IntegrationError> {
-        for integration in self.get_all()?.into_iter().filter(|i| i.id != X_MCP_INTEGRATION_ID) {
+        for integration in self
+            .get_all()?
+            .into_iter()
+            .filter(|i| i.id != X_MCP_INTEGRATION_ID)
+        {
             let raw_state = self
                 .conn
                 .query_row(
@@ -546,11 +568,16 @@ impl<'a> IntegrationManager<'a> {
                 continue;
             };
             let pending = super::decode_pending_state(&raw_state);
-            if pending.expires_at.is_some_and(|expiry| expiry <= Utc::now().timestamp()) {
-                self.conn.execute(
-                    "UPDATE integrations SET oauth_state=NULL WHERE id=?1 AND oauth_state=?2",
-                    params![integration.id, raw_state],
-                ).map_err(|e| db_err("Failed to expire OAuth state", e))?;
+            if pending
+                .expires_at
+                .is_some_and(|expiry| expiry <= Utc::now().timestamp())
+            {
+                self.conn
+                    .execute(
+                        "UPDATE integrations SET oauth_state=NULL WHERE id=?1 AND oauth_state=?2",
+                        params![integration.id, raw_state],
+                    )
+                    .map_err(|e| db_err("Failed to expire OAuth state", e))?;
                 continue;
             }
             if pending.state == state {

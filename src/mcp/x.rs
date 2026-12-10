@@ -8,7 +8,13 @@ use std::sync::Arc;
 
 #[async_trait]
 pub trait XHost: Send + Sync {
-    async fn stage_write(&self, operation: &str, arguments: Value, agent: Option<String>, seat: Option<String>) -> Result<Value,String>;
+    async fn stage_write(
+        &self,
+        operation: &str,
+        arguments: Value,
+        agent: Option<String>,
+        seat: Option<String>,
+    ) -> Result<Value, String>;
     async fn read(&self, operation: &str, arguments: Value) -> Result<Value, String>;
 }
 
@@ -88,7 +94,7 @@ impl McpToolSurface for XToolSurface {
     ) -> ToolCallResult {
         let args = call.arguments.clone().unwrap_or_else(|| json!({}));
         if let Some(op) = super::x_write::operation(&call.name) {
-            return match self.0.stage_write(op,args,agent,seat).await {
+            return match self.0.stage_write(op, args, agent, seat).await {
                 Ok(value) => ToolCallResult::structured(value),
                 Err(error) => ToolCallResult::error_text(error),
             };
@@ -105,10 +111,12 @@ impl McpToolSurface for XToolSurface {
         }
         let post_id = args["post_id"].as_str().map(str::to_owned);
         match self.0.read(op, args).await {
-            Ok(value) if op == "post" => match post_id.and_then(|id| super::x_public::api_post(&id, &value)) {
-                Some(post) => ToolCallResult::structured(post),
-                None => ToolCallResult::error_text("X returned an incomplete post.".into()),
-            },
+            Ok(value) if op == "post" => {
+                match post_id.and_then(|id| super::x_public::api_post(&id, &value)) {
+                    Some(post) => ToolCallResult::structured(post),
+                    None => ToolCallResult::error_text("X returned an incomplete post.".into()),
+                }
+            }
             Ok(value) => ToolCallResult::structured(value),
             Err(message) => ToolCallResult::error_text(message),
         }
