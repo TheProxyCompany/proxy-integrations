@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 pub const DEFAULT_PROXY_ING_EMAIL: &str = "proxy@proxy.ing";
 
@@ -35,6 +36,8 @@ pub struct ProxyIngMailMessage {
     pub spf_verified: bool,
     #[serde(default)]
     pub dkim_verified: bool,
+    #[serde(default)]
+    pub internet_message_id: Option<String>,
     #[serde(default)]
     pub provider_message_id: Option<String>,
     #[serde(default)]
@@ -74,17 +77,65 @@ pub struct OutboundMailRequest {
     pub subject: String,
     pub body_text: String,
     pub body_html: Option<String>,
+    pub reply_to_id: Option<String>,
     pub thread_id: Option<String>,
     pub in_reply_to: Option<String>,
     pub is_draft: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "intent", rename_all = "snake_case")]
+pub enum ComposeIntent {
+    NewThread,
+    Reply {
+        reply_to_id: String,
+        reply_all: bool,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StagedOutboundMailMove {
+    pub provider: String,
+    pub account: String,
+    pub from: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub content_type: String,
+    #[serde(flatten)]
+    pub compose: ComposeIntent,
+    pub thread_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+    pub mailbox: Option<String>,
+    pub parent_excerpt: Option<String>,
+}
+
+pub fn staged_mail_sha256(mail: &StagedOutboundMailMove) -> Result<String, String> {
+    let encoded = serde_json::to_vec(mail).map_err(|error| error.to_string())?;
+    Ok(hex::encode(Sha256::digest(encoded)))
+}
+
 #[async_trait::async_trait]
 pub trait MailHost: Send + Sync {
+    async fn stage_outbound_mail_move(
+        self: Arc<Self>,
+        request: StagedOutboundMailMove,
+        agent: Option<String>,
+        seat: Option<String>,
+    ) -> Result<serde_json::Value, String>;
+    fn verify_approved_mail_delivery(
+        &self,
+        move_id: &str,
+        payload_sha256: &str,
+    ) -> Result<(), String>;
     fn mailbox(&self) -> Result<Box<dyn Mailbox>, String>;
     async fn dispatch(
         self: Arc<Self>,
         request: OutboundMailRequest,
+        approved_move: Option<(&str, &str)>,
     ) -> Result<ProxyIngMailMessage, String>;
 }
 pub trait Mailbox {
