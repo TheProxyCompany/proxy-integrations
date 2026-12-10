@@ -1,6 +1,10 @@
 //! Mail MCP tool definitions, surface, and multi-provider routing.
 
+mod compose;
+mod deliver;
 mod proxy_ing;
+
+pub use deliver::{compose, deliver_approved, save_draft};
 
 use std::sync::Arc;
 
@@ -13,10 +17,8 @@ use proxy_node_server::mcp_protocol::{ToolCallResult, ToolDefinition};
 
 pub use proxy_ing::resolve_proxy_ing_account;
 use proxy_ing::{
-    all_recipients_are_proxy_ing, build_proxy_ing_folders, compose_proxy_ing_mail,
-    format_external_reply_request, get_proxy_ing_message_payload, has_explicit_mail_selector,
-    matches_proxy_ing_filter, proxy_ing_account_descriptor, reply_proxy_ing_mail,
-    search_proxy_ing_messages, targets_only_proxy_ing,
+    build_proxy_ing_folders, get_proxy_ing_message_payload, matches_proxy_ing_filter,
+    proxy_ing_account_descriptor, search_proxy_ing_messages, targets_only_proxy_ing,
 };
 
 pub fn tools() -> Vec<ToolDefinition> {
@@ -45,7 +47,7 @@ pub fn tools() -> Vec<ToolDefinition> {
             name: "mail_list_folders".to_string(),
             title: Some("List Mail Folders".to_string()),
             description:
-                "List mail folders or labels across native <username>@proxy.ing, Google, Microsoft, and local Apple Mail accounts. Omit provider and account to fan out across every connected mail account."
+                "List mail folders or labels across native <username>@proxy.ing, Google, Microsoft, and local Apple Mail accounts. Omit provider and account to search connected accounts."
                     .to_string(),
             annotations: read_only_annotations(),
             input_schema: json!({
@@ -61,7 +63,7 @@ pub fn tools() -> Vec<ToolDefinition> {
             name: "mail_search_messages".to_string(),
             title: Some("Search Mail".to_string()),
             description:
-                "Search mail across native <username>@proxy.ing, Google, Microsoft, and local Apple Mail accounts. Omit provider and account to fan out across every connected mail account."
+                "Pass a result message ID to mail_send as reply_to_id to reply. Search mail across native <username>@proxy.ing, Google, Microsoft, and local Apple Mail accounts. Omit provider and account to search connected accounts."
                     .to_string(),
             annotations: read_only_annotations(),
             input_schema: json!({
@@ -86,7 +88,7 @@ pub fn tools() -> Vec<ToolDefinition> {
             name: "mail_get_message".to_string(),
             title: Some("Get Mail Message".to_string()),
             description:
-                "Fetch a full email message or thread by ID across native <username>@proxy.ing and connected mail accounts."
+                "Read a message or thread. Use the parent message ID as reply_to_id on mail_send."
                     .to_string(),
             annotations: read_only_annotations(),
             input_schema: json!({
@@ -104,7 +106,7 @@ pub fn tools() -> Vec<ToolDefinition> {
             name: "mail_create_draft".to_string(),
             title: Some("Create Mail Draft".to_string()),
             description:
-                "Create a draft email message on native <username>@proxy.ing or a connected writable mail account."
+                "Save a draft without sending it. Pass reply_to_id to draft a reply in its original thread."
                     .to_string(),
             annotations: write_annotations(),
             input_schema: compose_schema(&provider_enum),
@@ -114,48 +116,10 @@ pub fn tools() -> Vec<ToolDefinition> {
             name: "mail_send".to_string(),
             title: Some("Send Mail".to_string()),
             description:
-                "Send an email message from native <username>@proxy.ing or a connected writable mail account."
+                "Start an email or pass reply_to_id to reply in its original thread. Agent sends await approval in Proxy."
                     .to_string(),
             annotations: write_annotations(),
             input_schema: compose_schema(&provider_enum),
-            output_schema: None,
-        },
-        ToolDefinition {
-            name: "mail_reply".to_string(),
-            title: Some("Reply to Mail".to_string()),
-            description:
-                "Reply to an existing email message or thread from native <username>@proxy.ing or a connected writable mail account, preserving thread headers."
-                    .to_string(),
-            annotations: write_annotations(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string", "description": "Message ID or thread ID to reply to." },
-                    "body": { "type": "string", "description": "Reply body content." },
-                    "reply_all": { "type": "boolean", "description": "Include original To/Cc recipients (default false)." },
-                    "cc": {
-                        "oneOf": [
-                            { "type": "string" },
-                            { "type": "array", "items": { "type": "string" } }
-                        ]
-                    },
-                    "bcc": {
-                        "oneOf": [
-                            { "type": "string" },
-                            { "type": "array", "items": { "type": "string" } }
-                        ]
-                    },
-                    "subject": { "type": "string", "description": "Optional subject override (defaults to Re: <original subject>)." },
-                    "content_type": {
-                        "type": "string",
-                        "enum": ["text/plain", "text/html"],
-                        "default": "text/plain"
-                    },
-                    "provider": { "type": "string", "enum": provider_enum },
-                    "account": { "type": "string", "description": "Optional account selector (e.g. <username>@proxy.ing)." }
-                },
-                "required": ["id", "body"]
-            }),
             output_schema: None,
         },
     ]
@@ -186,8 +150,9 @@ fn compose_schema(provider_enum: &Value) -> Value {
             },
             "subject": { "type": "string" },
             "body": { "type": "string" },
-            "thread_id": { "type": "string", "description": "Optional thread ID to attach to." },
-            "in_reply_to": { "type": "string", "description": "Optional RFC 5322 Message-ID being replied to." },
+            "reply_to_id": { "type": "string", "description": "Parent message ID for a native reply." },
+            "mailbox": { "type": "string", "description": "Parent mailbox when replying through Apple Mail without index access." },
+            "reply_all": { "type": "boolean", "default": false },
             "content_type": {
                 "type": "string",
                 "enum": ["text/plain", "text/html"],
@@ -203,7 +168,8 @@ fn compose_schema(provider_enum: &Value) -> Value {
                 "description": "Optional sender email selector (e.g. <username>@proxy.ing)."
             }
         },
-        "required": ["to", "subject", "body"]
+        "required": ["body"],
+        "anyOf": [{"required": ["reply_to_id"]}, {"required": ["to", "subject"]}]
     })
 }
 
@@ -635,122 +601,5 @@ pub async fn handle_get_message_with_host(
     match crate::bridge::call_swift_async("mail.get_message", &args).await {
         Ok(value) => ToolCallResult::structured(value),
         Err(err) => ToolCallResult::error(err.to_string()),
-    }
-}
-
-pub async fn handle_create_draft(args: Value) -> ToolCallResult {
-    handle_create_draft_with_host(args, None).await
-}
-
-pub async fn handle_create_draft_with_host(
-    args: Value,
-    pool: Option<Arc<dyn MailHost>>,
-) -> ToolCallResult {
-    compose_with_host(args, pool, true).await
-}
-
-pub async fn handle_send(args: Value) -> ToolCallResult {
-    handle_send_with_host(args, None).await
-}
-
-pub async fn handle_send_with_host(args: Value, pool: Option<Arc<dyn MailHost>>) -> ToolCallResult {
-    compose_with_host(args, pool, false).await
-}
-
-async fn has_connected_external_writable_mail_account() -> bool {
-    let Ok(value) =
-        crate::bridge::call_swift_async("mail.list_accounts", &json!({"writable_only": true}))
-            .await
-    else {
-        return false;
-    };
-    value
-        .get("accounts")
-        .and_then(Value::as_array)
-        .is_some_and(|accounts| {
-            accounts.iter().any(|acc| {
-                let provider = acc
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                !provider.is_empty()
-                    && !provider.eq_ignore_ascii_case("proxy.ing")
-                    && !provider.eq_ignore_ascii_case("proxying")
-            })
-        })
-}
-
-async fn compose_with_host(
-    args: Value,
-    pool: Option<Arc<dyn MailHost>>,
-    is_draft: bool,
-) -> ToolCallResult {
-    let local_email = resolve_proxy_ing_account(&pool);
-    if targets_only_proxy_ing(&args, &local_email) {
-        return compose_proxy_ing_mail(args, pool, &local_email, is_draft).await;
-    }
-
-    let no_explicit_selector = !has_explicit_mail_selector(&args);
-    if no_explicit_selector
-        && pool.is_some()
-        && (all_recipients_are_proxy_ing(&args)
-            || !has_connected_external_writable_mail_account().await)
-    {
-        return compose_proxy_ing_mail(args, pool, &local_email, is_draft).await;
-    }
-
-    let op = if is_draft {
-        "mail.create_draft"
-    } else {
-        "mail.send"
-    };
-    match crate::bridge::call_swift_async(op, &args).await {
-        Ok(value) => ToolCallResult::structured(value),
-        Err(err) => {
-            if no_explicit_selector && pool.is_some() {
-                compose_proxy_ing_mail(args, pool, &local_email, is_draft).await
-            } else {
-                ToolCallResult::error(err.to_string())
-            }
-        }
-    }
-}
-
-pub async fn handle_reply(args: Value) -> ToolCallResult {
-    handle_reply_with_host(args, None).await
-}
-
-pub async fn handle_reply_with_host(
-    args: Value,
-    pool: Option<Arc<dyn MailHost>>,
-) -> ToolCallResult {
-    let local_email = resolve_proxy_ing_account(&pool);
-    let Some(id) = args
-        .get("id")
-        .or_else(|| args.get("thread_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-    else {
-        return ToolCallResult::error("Missing required 'id' parameter".to_string());
-    };
-
-    if targets_only_proxy_ing(&args, &local_email) {
-        return reply_proxy_ing_mail(&id, args, pool, &local_email).await;
-    }
-
-    if matches_proxy_ing_filter(&args, &local_email)
-        && get_proxy_ing_message_payload(&pool, &id, &local_email).is_some()
-    {
-        return reply_proxy_ing_mail(&id, args, pool, &local_email).await;
-    }
-
-    match format_external_reply_request(&id, &args).await {
-        Ok(send_args) => match crate::bridge::call_swift_async("mail.send", &send_args).await {
-            Ok(value) => ToolCallResult::structured(value),
-            Err(err) => ToolCallResult::error(err.to_string()),
-        },
-        Err(err) => ToolCallResult::error(err),
     }
 }
