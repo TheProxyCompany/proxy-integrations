@@ -356,9 +356,7 @@ pub(super) async fn prepare(
         internet_message_id.clone()
     } else if provider == "proxy.ing" {
         unfolded(&["message_id", "provider_message_id"])?.filter(|value| {
-            !value.starts_with("internal:")
-                && !value.starts_with("mail-")
-                && value.contains('@')
+            !value.starts_with("internal:") && !value.starts_with("mail-") && value.contains('@')
         })
     } else {
         let fallback = unfolded(&["message_id", "provider_message_id"])?
@@ -427,4 +425,3 @@ pub(super) async fn prepare(
         parent_excerpt,
     })
 }
-
