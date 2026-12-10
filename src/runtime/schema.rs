@@ -265,6 +265,30 @@ pub fn init_schema(conn: &Connection) -> Result<(), IntegrationError> {
             UNIQUE(provider, provider_account_id)
         );
 
+        CREATE TABLE IF NOT EXISTS x_move_deliveries (
+            handle TEXT NOT NULL,
+            move_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            payload_sha256 TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            result TEXT,
+            receipt_recorded INTEGER NOT NULL DEFAULT 0,
+            direct_callback_due INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS x_bookmarks_cache (
+            account_id TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+            tweet_id TEXT NOT NULL,
+            post_json TEXT NOT NULL,
+            saved_order INTEGER NOT NULL,
+            PRIMARY KEY(account_id,tweet_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_x_bookmarks_order ON x_bookmarks_cache(account_id,saved_order DESC);
+        CREATE TABLE IF NOT EXISTS x_bookmark_sync (
+            account_id TEXT PRIMARY KEY REFERENCES cloud_accounts(id) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS cloud_account_grants (
             account_id TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
             integration_id TEXT NOT NULL REFERENCES integrations(id) ON DELETE CASCADE,

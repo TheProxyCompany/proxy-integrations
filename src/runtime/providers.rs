@@ -126,6 +126,22 @@ pub async fn fetch_provider_account_identity(
     (spec.parse_identity)(payload)
 }
 
+pub(super) fn x_oauth_config(client_id: String, scopes: Vec<String>) -> OAuthConfig {
+    OAuthConfig {
+        client_id,
+        scopes,
+        client_secret: None,
+        extra_authorization_params: HashMap::new(),
+        auth_url: "https://x.com/i/oauth2/authorize".into(),
+        token_url: "https://api.theproxycompany.com/v1/x/oauth/exchange".into(),
+        token_request_format: OAuthTokenRequestFormat::Json,
+        pkce_required: true,
+        redirect_uri: Some("https://api.theproxycompany.com/v1/x/oauth/callback".into()),
+        refresh_url: None,
+        resource: None,
+    }
+}
+
 fn google_workspace_oauth_config() -> OAuthConfig {
     OAuthConfig {
         client_id: "66453881055-aqta97d1tave8bi5kbljrsa2mpuo87ut.apps.googleusercontent.com"

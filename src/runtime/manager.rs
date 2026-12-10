@@ -1,5 +1,4 @@
 use super::*;
-use sha2::{Digest, Sha256};
 
 fn db_err(context: &str, err: impl std::fmt::Display) -> IntegrationError {
     IntegrationError::Other(format!("{context}: {err}"))
@@ -105,6 +104,14 @@ impl<'a> IntegrationManager<'a> {
         MESSAGES_MCP_NAME,
         MESSAGES_MCP_DESCRIPTION,
         messages_mcp_url
+    );
+    builtin_http_integration!(
+        ensure_builtin_x_mcp,
+        X_MCP_INTEGRATION_ID,
+        X_MCP_SLUG,
+        X_MCP_NAME,
+        X_MCP_DESCRIPTION,
+        x_mcp_url
     );
     builtin_http_integration!(
         ensure_builtin_mail_mcp,
@@ -394,6 +401,18 @@ impl<'a> IntegrationManager<'a> {
         self.store_pending_oauth_flow(&anchor.id, oauth_config, redirect_uri, Some(provider))
     }
 
+    pub fn start_x_oauth_flow(
+        &self,
+        client_id: String,
+        scopes: Vec<String>,
+    ) -> Result<String, IntegrationError> {
+        let config = providers::x_oauth_config(client_id, scopes);
+        let anchor = self
+            .get_by_slug(X_MCP_SLUG)?
+            .ok_or_else(|| IntegrationError::Other("X integration is unavailable".into()))?;
+        self.store_pending_oauth_flow(&anchor.id, config, None, Some(X_MCP_SLUG))
+    }
+
     fn store_pending_oauth_flow(
         &self,
         integration_id: &str,
@@ -491,11 +510,27 @@ impl<'a> IntegrationManager<'a> {
         Ok(())
     }
 
+    /// Called inside the host's immediate transaction, before contacting the gateway.
+    pub fn consume_x_oauth_state(&self, state: &str) -> Result<Option<OAuthPendingState>, IntegrationError> {
+        let raw: Option<String> = self.conn.query_row(
+            "SELECT oauth_state FROM integrations WHERE id=?1", [X_MCP_INTEGRATION_ID],
+            |row| row.get(0),
+        ).optional().map_err(|e| db_err("Read X authorization", e))?.flatten();
+        let Some(raw) = raw else { return Ok(None) };
+        let pending = super::decode_pending_state(&raw);
+        if pending.state != state { return Ok(None); }
+        let consumed = self.conn.execute(
+            "UPDATE integrations SET oauth_state=NULL WHERE id=?1 AND oauth_state=?2",
+            params![X_MCP_INTEGRATION_ID, raw],
+        ).map_err(|e| db_err("Consume X authorization", e))?;
+        Ok((consumed == 1 && pending.expires_at.is_none_or(|t| t > Utc::now().timestamp())).then_some(pending))
+    }
+
     pub fn find_pending_oauth_flow(
         &self,
         state: &str,
     ) -> Result<Option<(Integration, OAuthPendingState)>, IntegrationError> {
-        for integration in self.get_all()? {
+        for integration in self.get_all()?.into_iter().filter(|i| i.id != X_MCP_INTEGRATION_ID) {
             let raw_state = self
                 .conn
                 .query_row(
@@ -511,6 +546,13 @@ impl<'a> IntegrationManager<'a> {
                 continue;
             };
             let pending = super::decode_pending_state(&raw_state);
+            if pending.expires_at.is_some_and(|expiry| expiry <= Utc::now().timestamp()) {
+                self.conn.execute(
+                    "UPDATE integrations SET oauth_state=NULL WHERE id=?1 AND oauth_state=?2",
+                    params![integration.id, raw_state],
+                ).map_err(|e| db_err("Failed to expire OAuth state", e))?;
+                continue;
+            }
             if pending.state == state {
                 return Ok(Some((integration, pending)));
             }
@@ -621,10 +663,10 @@ impl<'a> IntegrationManager<'a> {
 
             tx.execute(
                 "UPDATE integrations SET status = 'connected',
-                 oauth_state = CASE WHEN id = ?1 THEN NULL ELSE oauth_state END,
+                 oauth_state = CASE WHEN id = ?1 AND id != ?4 THEN NULL ELSE oauth_state END,
                  connected_at = COALESCE(connected_at, ?2), error_message = NULL,
                  updated_at = ?2 WHERE id = ?3",
-                params![id, now, integration_id],
+                params![id, now, integration_id, X_MCP_INTEGRATION_ID],
             )
             .map_err(|e| db_err("Failed to mark OAuth integration connected for account", e))?;
         }
@@ -850,15 +892,6 @@ fn validate_loopback_redirect_uri(raw: &str) -> Result<String, IntegrationError>
     }
 
     Ok(value.to_string())
-}
-
-fn cloud_account_id(provider: &str, provider_account_id: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(provider.as_bytes());
-    hasher.update(b":");
-    hasher.update(provider_account_id.as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    format!("cloud-{provider}-{}", &digest[..24])
 }
 
 #[cfg(test)]
