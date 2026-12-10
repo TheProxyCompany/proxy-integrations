@@ -43,6 +43,7 @@ fn def() -> &'static ToolDef {
                 "pid": { "type": "integer", "description": "Target process ID for window-scoped cursor moves." },
                 "window_id": { "type": "integer", "description": "Target window ID for window-scoped cursor moves." },
                 "element_token": cua_driver_core::tool_schema::element_token_schema(),
+                "capture_id": {"type":"string"},
                 "match_label": {
                     "type": "string",
                     "description": "Live semantic AX target label inside (pid, window_id)."
@@ -87,6 +88,21 @@ impl Tool for MoveCursorTool {
     async fn invoke(&self, mut args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
 
+        let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
+        self.state.cursor_registry.clear_parked_window(&cursor_id);
+
+        if args.get("capture_id").is_some()
+            && (!args["pid"].is_number()
+                || !args["window_id"].is_number()
+                || !args["x"].is_number()
+                || !args["y"].is_number()
+                || ["element_token", "match_label", "match_role"]
+                    .iter()
+                    .any(|key| args.get(*key).is_some()))
+        {
+            return ToolResult::error("A capture-bound move requires window pixel coordinates.");
+        }
+
         if let Err(refusal) = super::click::target_helpers::resolve_normalized_xy_args(
             "move_cursor",
             &self.state,
@@ -122,15 +138,18 @@ impl Tool for MoveCursorTool {
                 .map(|app| inactive_app_note(&app))
                 .unwrap_or_default();
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Moved the real desktop pointer to ({x:.1}, {y:.1}).{note}"
-                ))
-                .with_structured(serde_json::json!({
-                    "scope": "desktop",
-                    "x": x,
-                    "y": y,
-                    "effect": "unverifiable"
-                })),
+                Ok(Ok(())) => {
+                    self.state.cursor_registry.update_position(&cursor_id, x, y);
+                    ToolResult::text(format!(
+                        "Moved the real desktop pointer to ({x:.1}, {y:.1}).{note}"
+                    ))
+                    .with_structured(serde_json::json!({
+                        "scope": "desktop",
+                        "x": x,
+                        "y": y,
+                        "effect": "unverifiable"
+                    }))
+                }
                 Ok(Err(error)) => {
                     ToolResult::error(format!("desktop pointer move failed: {error}"))
                 }
@@ -193,24 +212,28 @@ impl Tool for MoveCursorTool {
                 )
                 .with_structured(serde_json::json!({ "code": "window_id_required" }));
             };
-            let (sx, sy) = match super::click::target_helpers::element_window_screenshot_xy(
-                "move_cursor",
-                &self.state,
-                &args,
-                pid,
-                wid,
-                element,
-            )
-            .await
-            {
-                Ok(pt) => pt,
-                Err(refusal) => return refusal,
-            };
-            if let Some(obj) = args.as_object_mut() {
-                obj.insert("x".into(), serde_json::json!(sx));
-                obj.insert("y".into(), serde_json::json!(sy));
-            }
-            return self.move_over_window(&args, pid, wid).await;
+            let ((native_x, native_y), frame) =
+                match super::click::target_helpers::element_window_native_xy(
+                    "move_cursor",
+                    wid,
+                    element,
+                )
+                .await
+                {
+                    Ok(pt) => pt,
+                    Err(refusal) => return refusal,
+                };
+            let (_, _, local_x, local_y) = frame.to_screen(native_x, native_y);
+            return self
+                .move_over_window_native(
+                    &args,
+                    pid,
+                    wid,
+                    (native_x, native_y),
+                    (local_x, local_y),
+                    frame,
+                )
+                .await;
         }
         if args.opt_i64("pid").is_some() && args.opt_u64("window_id").is_none() {
             super::default_window_for_pid(&mut args);
@@ -229,7 +252,6 @@ impl Tool for MoveCursorTool {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
 
         self.state.cursor_registry.update_position(&cursor_id, x, y);
         // Drive the DRAWN cursor via the same path as click's animation. A raw
@@ -246,12 +268,6 @@ impl Tool for MoveCursorTool {
 }
 
 impl MoveCursorTool {
-    /// `target: {kind: "window", pid, window_id}`: x/y are window-local
-    /// screenshot pixels, as for `click`. Moves the agent cursor there. It
-    /// sends no input: AppKit derives hover (tracking areas, tooltips) from
-    /// the real pointer, and pointer-move events posted to a background app
-    /// do not reach its tracking areas (VM check, 11 Oct 2026: BenchLab saw no
-    /// hover through the SkyLight, public or both routes).
     async fn move_over_window(&self, args: &Value, pid: i32, wid: u32) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
         if !self.state.cursor_overlay_available {
@@ -261,20 +277,41 @@ impl MoveCursorTool {
             (Ok(x), Ok(y)) => (x, y),
             (Err(e), _) | (_, Err(e)) => return e,
         };
-        let ratio = match super::screenshot_scale(&self.state, args, pid, Some(wid)) {
-            Ok(ratio) => ratio,
+        let native = if let Some(id) = args["capture_id"].as_str() {
+            self.state
+                .capture_bindings
+                .admit_window_click(id, args, pid, wid, x, y)
+        } else {
+            super::screenshot_scale(&self.state, args, pid, Some(wid))
+                .map(|ratio| (x * ratio, y * ratio))
+        };
+        let (native_x, native_y) = match native {
+            Ok(point) => point,
             Err(refusal) => return refusal,
         };
         let frame = match super::px_frame::resolve_or_refuse(wid).await {
             Ok(frame) => frame,
             Err(refusal) => return refusal,
         };
-        let (screen_x, screen_y, local_x, local_y) = frame.to_screen(x * ratio, y * ratio);
-        if local_x < 0.0
-            || local_y < 0.0
-            || local_x > frame.bounds.width
-            || local_y > frame.bounds.height
-        {
+        self.move_over_window_native(args, pid, wid, (native_x, native_y), (x, y), frame)
+            .await
+    }
+
+    async fn move_over_window_native(
+        &self,
+        args: &Value,
+        pid: i32,
+        wid: u32,
+        (native_x, native_y): (f64, f64),
+        (display_x, display_y): (f64, f64),
+        frame: super::px_frame::WindowPxFrame,
+    ) -> ToolResult {
+        if !self.state.cursor_overlay_available {
+            return super::cursor_overlay_unavailable();
+        }
+        let cursor_id = super::cursor_tools::resolve_cursor_key(args);
+        let (screen_x, screen_y, local_x, local_y) = frame.to_screen(native_x, native_y);
+        if !frame.contains_or_owned_popup(pid, wid, screen_x, screen_y) {
             return ToolResult::error(format!(
                 "move_cursor: window-local point ({local_x:.1}, {local_y:.1}) pt lies outside \
                  window {wid}'s {:.0}×{:.0} pt frame. Re-read coordinates from a fresh \
@@ -282,23 +319,60 @@ impl MoveCursorTool {
                 frame.bounds.width, frame.bounds.height
             ));
         }
-        let cursor_id = super::cursor_tools::resolve_cursor_key(args);
+        let lease = match super::gate_background_window_action(
+            pid,
+            wid,
+            None,
+            cua_driver_core::background_input::BackgroundAction::WindowPointer,
+        )
+        .await
+        {
+            Ok(lease) => lease,
+            Err(result) => return result,
+        };
         crate::cursor::overlay::send_command(
             cursor_id.clone(),
             cursor_overlay::OverlayCommand::PinAbove(wid as u64),
         );
-        crate::cursor::overlay::animate_cursor_to_paced(cursor_id.clone(), screen_x, screen_y)
-            .await;
+        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), screen_x, screen_y).await;
+        if let Err(refusal) = lease
+            .gate_again(
+                wid,
+                None,
+                cua_driver_core::background_input::BackgroundAction::WindowPointer,
+            )
+            .await
+        {
+            return refusal;
+        }
+        if let Err(refusal) = super::px_frame::recheck_grounded_point(screen_x, screen_y).await {
+            return refusal;
+        }
+        let route = match tokio::task::spawn_blocking(move || {
+            crate::input::mouse::hover_window(pid, wid, (screen_x, screen_y), (local_x, local_y))
+        })
+        .await
+        {
+            Ok(Ok(route)) => route,
+            Ok(Err(error)) => return ToolResult::error(error.to_string()),
+            Err(error) => return ToolResult::error(format!("Hover task failed: {error}")),
+        };
+        let parked = match frame.parked(pid, wid, [native_x, native_y]).await {
+            Ok(parked) => parked,
+            Err(refusal) => return refusal,
+        };
         self.state
             .cursor_registry
-            .update_position(&cursor_id, screen_x, screen_y);
+            .park(&cursor_id, screen_x, screen_y, Some(parked));
+        super::click::noop_guard::clear_pixels(args);
         if crate::apps::frontmost_pid() == Some(pid) {
             return ToolResult::text(format!(
-                "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
+                "Agent cursor '{cursor_id}' moved over window {wid} at ({display_x:.0}, {display_y:.0}); the real \
                  pointer did not move."
             ))
             .with_structured(serde_json::json!({
                 "scope": "window",
+                "hover_post_route": route,
                 "window_id": wid,
                 "screen_point": [screen_x, screen_y],
                 "hover_delivered": false,
@@ -327,7 +401,16 @@ impl MoveCursorTool {
             };
             let revealed = reveal.revealed_new_controls();
             if !revealed && chromium {
-                return browser_hover_result(&cursor_id, pid, wid, x, y, screen_x, screen_y);
+                return browser_hover_result(
+                    &cursor_id,
+                    pid,
+                    wid,
+                    display_x,
+                    display_y,
+                    screen_x,
+                    screen_y,
+                    route,
+                );
             }
             let outcome = if revealed {
                 format!(
@@ -346,7 +429,7 @@ impl MoveCursorTool {
                 )
             };
             return ToolResult::text(format!(
-                "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). {outcome}"
+                "Agent cursor '{cursor_id}' moved over window {wid} at ({display_x:.0}, {display_y:.0}). {outcome}"
             ))
             .with_structured(serde_json::json!({
                 "scope": "window",
@@ -354,6 +437,7 @@ impl MoveCursorTool {
                 "screen_point": [screen_x, screen_y],
                 "hover_delivered": true,
                 "hover_route": "ax_alternate_ui",
+                "hover_post_route": route,
                 "alternate_ui_visible": reveal.visible,
                 "new_elements": reveal.elements_after.saturating_sub(reveal.elements_before),
                 "effect": if revealed { "confirmed" } else { "unverifiable" }
@@ -367,7 +451,7 @@ impl MoveCursorTool {
             if let Ok(reply) = crate::browser::ElectronJs::execute_main(&js, pid).await {
                 if crate::input::hover::electron_hover_delivered(&reply) {
                     return ToolResult::text(format!(
-                        "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). \
+                        "Agent cursor '{cursor_id}' moved over window {wid} at ({display_x:.0}, {display_y:.0}). \
                          Hovered the Electron page there with webContents.sendInputEvent, without \
                          the real pointer, focus or raise. Hover effects in the page update; \
                          native tooltips do not show."
@@ -378,32 +462,39 @@ impl MoveCursorTool {
                         "screen_point": [screen_x, screen_y],
                         "hover_delivered": true,
                         "hover_route": "electron_input",
+                        "hover_post_route": route,
                         "effect": "unverifiable"
                     }));
                 }
             }
         }
         if chromium {
-            return browser_hover_result(&cursor_id, pid, wid, x, y, screen_x, screen_y);
+            return browser_hover_result(
+                &cursor_id,
+                pid,
+                wid,
+                display_x,
+                display_y,
+                screen_x,
+                screen_y,
+                route,
+            );
         }
         ToolResult::text(format!(
-            "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
-             pointer did not move.{BACKGROUND_HOVER_NOTE}"
+            "Agent cursor '{cursor_id}' moved over window {wid} at ({display_x:.0}, {display_y:.0}); the real \
+             pointer did not move. Posted a window hover via {route}; its effect is unverified."
         ))
         .with_structured(serde_json::json!({
             "scope": "window",
             "window_id": wid,
             "screen_point": [screen_x, screen_y],
             "hover_delivered": false,
+            "hover_post_route": route,
             "effect": "unverifiable"
         }))
     }
 }
 
-/// A window-target move over a background Chromium browser: the page saw no
-/// hover, and the browser tools are the route that delivers one without the
-/// user's pointer. Bench v2 PR-03 agents read the generic note's desktop
-/// option as the way forward and moved the user's pointer.
 fn browser_hover_result(
     cursor_id: &str,
     pid: i32,
@@ -412,16 +503,18 @@ fn browser_hover_result(
     y: f64,
     screen_x: f64,
     screen_y: f64,
+    route: &str,
 ) -> ToolResult {
     ToolResult::text(format!(
         "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
-         pointer did not move and the page saw no hover. {BROWSER_HOVER_NOTE}"
+         pointer did not move. A {route} hover was posted; page response is unverified. {BROWSER_HOVER_NOTE}"
     ))
     .with_structured(serde_json::json!({
         "scope": "window",
         "window_id": wid,
         "screen_point": [screen_x, screen_y],
         "hover_delivered": false,
+        "hover_post_route": route,
         "effect": "unverifiable",
         "next_call": {
             "tool": "get_browser_state",
@@ -437,16 +530,6 @@ const BROWSER_HOVER_NOTE: &str = "This is a web browser page: hover it with the 
      x,y) from that snapshot. If get_browser_state refuses, make the browser_prepare call in its \
      detail.next_call. A desktop-scope move_cursor would move the user's pointer and refuses \
      over a background app.";
-
-/// What a window-target move does not do for a background app.
-const BACKGROUND_HOVER_NOTE: &str = " The app is in the background, so it sees no hover: \
-     macOS apps track hover and show tooltips from the real pointer, and nothing under this \
-     point offers a background route (no AXShowAlternateUI, not an Electron page). For a web \
-     page in Chrome use browser_pointer hover. A control that only appears on hover, or a \
-     tooltip, cannot be revealed without the user's pointer (scope:\"desktop\") or the app in \
-     front (bring_to_front); use either only if the user allows it. Look first for the same \
-     command elsewhere: a menu item, a context menu, a keyboard shortcut, or help text in \
-     get_window_state.";
 
 /// The app that owns the frontmost ordinary window under a desktop point,
 /// when that app is not the active one. The driver's own windows (cursor
@@ -477,25 +560,19 @@ fn inactive_app_note(app: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_background_hover_note_names_both_routes_and_the_alternatives() {
-        let note = super::BACKGROUND_HOVER_NOTE;
-        assert!(note.contains("scope:\"desktop\""));
-        assert!(note.contains("bring_to_front"));
-        assert!(note.contains("only if the user allows it"));
-    }
-
-    #[test]
     fn the_browser_hover_note_routes_to_the_browser_tools_not_the_desktop() {
-        let result = super::browser_hover_result("default", 8601, 659, 344.0, 450.0, 384.0, 490.0);
+        let result = super::browser_hover_result(
+            "default", 8601, 659, 344.0, 450.0, 384.0, 490.0, "skylight",
+        );
         let value = serde_json::to_value(&result).unwrap();
         let text = value["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("the page saw no hover"));
         assert!(text.contains("get_browser_state"));
         assert!(text.contains("browser_pointer with action \"hover\""));
         assert!(text.contains("detail.next_call"));
         assert!(!text.contains("scope:\"desktop\""));
         let structured = result.structured_content.unwrap();
         assert_eq!(structured["hover_delivered"], false);
+        assert_eq!(structured["hover_post_route"], "skylight");
         assert_eq!(structured["next_call"]["tool"], "get_browser_state");
         assert_eq!(structured["next_call"]["arguments"]["pid"], 8601);
     }

@@ -159,6 +159,77 @@ fn encode_png_rgba(img: ImageBuffer<Rgba<u8>, Vec<u8>>) -> anyhow::Result<Vec<u8
 
 const MAX_COMPOSITE_CANVAS_EDGE_PX: u32 = 16_384;
 
+fn popup_rectangle(base: &WindowBounds, scale: f64, child: &WindowBounds) -> ([i64; 2], [u32; 2]) {
+    (
+        [
+            ((child.x - base.x) * scale).round() as i64,
+            ((child.y - base.y) * scale).round() as i64,
+        ],
+        [
+            (child.width * scale).round().max(1.0) as u32,
+            (child.height * scale).round().max(1.0) as u32,
+        ],
+    )
+}
+
+fn extend_canvas(canvas: &mut [u32; 2], offset: [i64; 2], size: [u32; 2]) -> bool {
+    let end = [
+        offset[0] + i64::from(size[0]),
+        offset[1] + i64::from(size[1]),
+    ];
+    if end.iter().any(|edge| *edge <= 0) {
+        return false;
+    }
+    for (extent, edge) in canvas.iter_mut().zip(end) {
+        if let Ok(edge) = u32::try_from(edge) {
+            *extent = (*extent).max(edge.min(MAX_COMPOSITE_CANVAS_EDGE_PX));
+        }
+    }
+    true
+}
+
+pub(super) fn canvas_for_windows(
+    mut native: [u32; 2],
+    base: &WindowBounds,
+    scale: f64,
+    children: &[WindowInfo],
+) -> [u32; 2] {
+    for child in children {
+        let (offset, size) = popup_rectangle(base, scale, &child.bounds);
+        extend_canvas(&mut native, offset, size);
+    }
+    native
+}
+
+pub(super) fn owned_popups_in(
+    windows: Vec<WindowInfo>,
+    pid: i32,
+    window_id: u32,
+    bounds: &WindowBounds,
+) -> Vec<WindowInfo> {
+    let layer = windows
+        .iter()
+        .find(|window| window.pid == pid && window.window_id == window_id && window.is_on_screen)
+        .map_or(0, |window| window.layer);
+    select_transient_child_windows(windows, pid, window_id, layer, bounds)
+}
+
+pub(super) fn canvas_from_window_list(
+    pid: i32,
+    window_id: u32,
+    bounds: &WindowBounds,
+    scale: f64,
+    native: [u32; 2],
+    windows: Vec<WindowInfo>,
+) -> [u32; 2] {
+    canvas_for_windows(
+        native,
+        bounds,
+        scale,
+        &owned_popups_in(windows, pid, window_id, bounds),
+    )
+}
+
 /// In-memory single-pass variant of [`composite_owned_popups`] operating
 /// directly on a decoded `RgbaImage` without intermediate PNG re-encoding.
 /// Expands the right/bottom canvas extent when an owned popup overhangs
@@ -175,18 +246,7 @@ pub fn composite_owned_popups_rgba(
         return base_img;
     }
     let all_pid_windows = crate::windows::pid_on_screen_windows_any_layer(pid);
-    let base_layer = all_pid_windows
-        .iter()
-        .find(|w| w.window_id == base_window_id)
-        .map(|w| w.layer)
-        .unwrap_or(0);
-    let children = select_transient_child_windows(
-        all_pid_windows,
-        pid,
-        base_window_id,
-        base_layer,
-        base_bounds,
-    );
+    let children = owned_popups_in(all_pid_windows, pid, base_window_id, base_bounds);
     if children.is_empty() {
         return base_img;
     }
@@ -216,18 +276,7 @@ pub fn composite_owned_popups(
         return base_png_bytes;
     }
     let all_pid_windows = crate::windows::pid_on_screen_windows_any_layer(pid);
-    let base_layer = all_pid_windows
-        .iter()
-        .find(|w| w.window_id == base_window_id)
-        .map(|w| w.layer)
-        .unwrap_or(0);
-    let children = select_transient_child_windows(
-        all_pid_windows,
-        pid,
-        base_window_id,
-        base_layer,
-        base_bounds,
-    );
+    let children = owned_popups_in(all_pid_windows, pid, base_window_id, base_bounds);
     if children.is_empty() {
         return base_png_bytes;
     }
@@ -254,8 +303,7 @@ where
     if children.is_empty() {
         return (base_img, false);
     }
-    let mut max_w = base_img.width();
-    let mut max_h = base_img.height();
+    let mut canvas_size = [base_img.width(), base_img.height()];
     let mut prepared: Vec<(ImageBuffer<Rgba<u8>, Vec<u8>>, i64, i64)> =
         Vec::with_capacity(children.len());
 
@@ -266,10 +314,8 @@ where
         let Ok(mut child_img) = decode_png_rgba(&child_png) else {
             continue;
         };
-        let expected_w = (child.bounds.width * scale).round().max(1.0) as u32;
-        let expected_h = (child.bounds.height * scale).round().max(1.0) as u32;
-        if child_img.width().abs_diff(expected_w) > 2 || child_img.height().abs_diff(expected_h) > 2
-        {
+        let (offset, [expected_w, expected_h]) = popup_rectangle(base_bounds, scale, &child.bounds);
+        if child_img.dimensions() != (expected_w, expected_h) {
             child_img = DynamicImage::ImageRgba8(child_img)
                 .resize_exact(
                     expected_w,
@@ -278,26 +324,16 @@ where
                 )
                 .to_rgba8();
         }
-        let offset_x = ((child.bounds.x - base_bounds.x) * scale).round() as i64;
-        let offset_y = ((child.bounds.y - base_bounds.y) * scale).round() as i64;
-        let end_x = offset_x + i64::from(child_img.width());
-        let end_y = offset_y + i64::from(child_img.height());
-        if end_x <= 0 || end_y <= 0 {
-            continue;
+        if extend_canvas(&mut canvas_size, offset, child_img.dimensions().into()) {
+            prepared.push((child_img, offset[0], offset[1]));
         }
-        if let Ok(req_w) = u32::try_from(end_x) {
-            max_w = max_w.max(req_w.min(MAX_COMPOSITE_CANVAS_EDGE_PX));
-        }
-        if let Ok(req_h) = u32::try_from(end_y) {
-            max_h = max_h.max(req_h.min(MAX_COMPOSITE_CANVAS_EDGE_PX));
-        }
-        prepared.push((child_img, offset_x, offset_y));
     }
 
     if prepared.is_empty() {
         return (base_img, false);
     }
 
+    let [max_w, max_h] = canvas_size;
     let mut canvas = if max_w > base_img.width() || max_h > base_img.height() {
         let mut expanded = ImageBuffer::from_pixel(max_w, max_h, Rgba([0, 0, 0, 0]));
         alpha_composite_rgba(&mut expanded, &base_img, 0, 0);
@@ -403,14 +439,17 @@ mod tests {
 
         // Popup starts at (105, 106) pt with size 8x8 pt -> at 2x scale offset (10, 12) px, size 16x16 px (partially overflows 20x20 base).
         let child = win(99, 42, 101, 2, (105.0, 106.0, 8.0, 8.0), true);
-        let popup_img = ImageBuffer::from_pixel(16, 16, Rgba([240, 10, 20, 255]));
+        let popup_img = ImageBuffer::from_pixel(17, 15, Rgba([240, 10, 20, 255]));
         let popup_png = encode_png_rgba(popup_img).unwrap();
 
+        let live_canvas =
+            canvas_for_windows([20, 20], &base_bounds, 2.0, std::slice::from_ref(&child));
         let out_png = composite_owned_popups_with(&base_bounds, 2.0, base_png, &[child], |wid| {
             assert_eq!(wid, 99);
             Ok(popup_png.clone())
         });
         let out = decode_png_rgba(&out_png).unwrap();
+        assert_eq!([out.width(), out.height()], live_canvas);
         assert_eq!((out.width(), out.height()), (26, 28));
         assert_eq!(out.get_pixel(5, 5).0, [20, 40, 60, 255]);
         assert_eq!(out.get_pixel(12, 14).0, [240, 10, 20, 255]);

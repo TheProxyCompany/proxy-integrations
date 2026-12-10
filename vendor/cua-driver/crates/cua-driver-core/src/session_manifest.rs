@@ -101,11 +101,12 @@ impl SessionManifest {
 
     pub fn decision(&self, tool: &str) -> ManifestDecision {
         let tool = canonical_tool_name(tool);
-        if self.deny.contains(tool) {
+        let native = crate::grounding::native_tool(tool);
+        if self.deny.contains(native) {
             ManifestDecision::Deny
-        } else if self.ask.contains(tool) {
+        } else if self.ask.contains(native) {
             ManifestDecision::Ask
-        } else if self.allow.contains(tool) {
+        } else if self.allow.contains(tool) || self.allow.contains(native) {
             ManifestDecision::Allow
         } else {
             ManifestDecision::Undeclared
@@ -981,6 +982,9 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             const ORIGIN_BYPASS_TOOLS: &[&str] = &[
                 "page",
                 "click",
+                "left_click",
+                "move_cursor",
+                "locate",
                 "double_click",
                 "right_click",
                 "drag",
@@ -1050,7 +1054,13 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
 fn validate_tools(section: &str, tools: Vec<String>) -> Result<HashSet<String>, String> {
     let mut validated = HashSet::new();
     for tool in tools {
-        let canonical = canonical_tool_name(tool.trim()).to_owned();
+        let name = canonical_tool_name(tool.trim());
+        let canonical = if section == "allow" {
+            name
+        } else {
+            crate::grounding::native_tool(name)
+        }
+        .to_owned();
         if canonical.is_empty()
             || crate::authorization::advertised_risk_for(&canonical).class
                 == crate::authorization::RiskClass::Unclassified
@@ -1070,6 +1080,7 @@ fn validate_tools(section: &str, tools: Vec<String>) -> Result<HashSet<String>, 
 
 fn canonical_tool_name(tool: &str) -> &str {
     match tool {
+        "computer_point" => "locate",
         "type_text_chars" => "type_text",
         other => crate::tool::renamed_tool(other).unwrap_or(other),
     }
@@ -1528,6 +1539,23 @@ ask:
                 .unwrap_err()
                 .contains("does not support ask.tools")
         );
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn cursor_aliases_cannot_widen_a_grant_or_escape_a_denial() {
+        let left = manifest("version: 3\nallow: {tools: [left_click, computer_point]}").unwrap();
+        assert_eq!(left.decision("left_click"), ManifestDecision::Allow);
+        assert_eq!(left.decision("click"), ManifestDecision::Undeclared);
+        assert_eq!(left.decision("locate"), ManifestDecision::Allow);
+        for deny in ["click", "left_click"] {
+            let policy = manifest(&format!(
+                "version: 3\nallow: {{tools: [get_config]}}\ndeny: {{tools: [{deny}]}}"
+            ))
+            .unwrap();
+            assert_eq!(policy.decision("click"), ManifestDecision::Deny);
+            assert_eq!(policy.decision("left_click"), ManifestDecision::Deny);
+        }
     }
 
     #[cfg(feature = "yaml")]
