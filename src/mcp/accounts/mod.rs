@@ -10,7 +10,7 @@ use async_trait::async_trait;
 
 use crate::mcp::accounts::mail_host::MailHost;
 use proxy_node_server::mcp_protocol::{
-    ServerInfo, ToolCallRequest, ToolCallResult, ToolDefinition,
+    ServerInfo, ToolCallRequest, ToolCallResult, ToolDefinition, ToolGrant,
 };
 use proxy_node_server::mcp_server::McpToolSurface;
 
@@ -85,6 +85,18 @@ impl McpToolSurface for MailToolSurface {
 
     fn session_prefix(&self) -> &'static str {
         "mail-session-"
+    }
+
+    fn participant_grant(&self, _: &str) -> ToolGrant {
+        ToolGrant::Seat
+    }
+
+    fn allows_unattributed_owner(&self) -> bool {
+        false
+    }
+
+    fn harness_seat_may_call(&self, name: &str) -> bool {
+        name == "mail_reply" || self.tools.iter().any(|tool| tool.name == name)
     }
 
     fn server_info(&self) -> ServerInfo {
