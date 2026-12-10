@@ -2718,7 +2718,7 @@ dependencies = [
 [[package]]
 name = "proxy-node-server"
 version = "0.0.0"
-source = "git+https://github.com/TheProxyCompany/proxy-node-server?rev=2a4c10f5fc711079bdc93e83296a866758a0ca71#2a4c10f5fc711079bdc93e83296a866758a0ca71"
+source = "git+https://github.com/TheProxyCompany/proxy-node-server?rev=89ea1b4f1cb1e7db72f9e27051407df75b28f127#89ea1b4f1cb1e7db72f9e27051407df75b28f127"
 dependencies = [
  "async-trait",
  "axum",
