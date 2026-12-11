@@ -37,10 +37,10 @@ pub async fn public_post(id: &str) -> Option<Value> {
         &[("id", id), ("lang", "en"), ("token", "1")],
     )
     .await
+    .filter(|post| post["id_str"].as_str() == Some(id))
+    .and_then(|post| syndication_post(id, &post))
     {
-        if post["id_str"].as_str() == Some(id) {
-            return syndication_post(id, &post);
-        }
+        return Some(post);
     }
     let embed = public_json(
         &http,

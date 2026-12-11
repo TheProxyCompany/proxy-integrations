@@ -287,7 +287,8 @@ pub fn init_schema(conn: &Connection) -> Result<(), IntegrationError> {
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS idx_x_bookmarks_order ON x_bookmarks_cache(account_id,saved_order DESC);
         CREATE TABLE IF NOT EXISTS x_bookmark_sync (
-            account_id TEXT PRIMARY KEY REFERENCES cloud_accounts(id) ON DELETE CASCADE
+            account_id TEXT PRIMARY KEY REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+            resume_token TEXT
         );
         CREATE TABLE IF NOT EXISTS cloud_account_grants (
             account_id TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
