@@ -288,7 +288,8 @@ pub fn init_schema(conn: &Connection) -> Result<(), IntegrationError> {
         CREATE INDEX IF NOT EXISTS idx_x_bookmarks_order ON x_bookmarks_cache(account_id,saved_order DESC);
         CREATE TABLE IF NOT EXISTS x_bookmark_sync (
             account_id TEXT PRIMARY KEY REFERENCES cloud_accounts(id) ON DELETE CASCADE,
-            resume_token TEXT
+            resume_token TEXT,
+            resume_floor_order INTEGER
         );
         CREATE TABLE IF NOT EXISTS cloud_account_grants (
             account_id TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
@@ -308,6 +309,14 @@ pub fn init_schema(conn: &Connection) -> Result<(), IntegrationError> {
         CREATE INDEX IF NOT EXISTS idx_cloud_accounts_provider_status ON cloud_accounts(provider, status);
         CREATE INDEX IF NOT EXISTS idx_cloud_account_grants_integration ON cloud_account_grants(integration_id, status);
     "#).map_err(|e| IntegrationError::Other(format!("Failed to init integrations schema: {}", e)))?;
+    let _ = conn.execute(
+        "ALTER TABLE x_bookmark_sync ADD COLUMN resume_token TEXT",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE x_bookmark_sync ADD COLUMN resume_floor_order INTEGER",
+        [],
+    );
 
     Ok(())
 }
