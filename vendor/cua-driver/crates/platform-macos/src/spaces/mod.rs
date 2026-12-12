@@ -247,15 +247,14 @@ impl SpaceManager {
             reg.virtual_spaces
                 .iter()
                 .filter_map(|(&sid, entry)| {
-                    if let Some(pid) = entry.owner_pid {
-                        return (!is_pid_alive(pid)).then_some(sid);
+                    if entry.owner_pid.is_some_and(|pid| !is_pid_alive(pid)) {
+                        return Some(sid);
                     }
-                    let session_idle = entry
-                        .owner_session
-                        .as_deref()
-                        .and_then(cua_driver_core::session::session_idle_duration);
                     let ttl_expired = entry.last_active_at.elapsed() >= idle_ttl
-                        && session_idle.is_none_or(|d| d >= idle_ttl);
+                        && !entry
+                            .owner_session
+                            .as_deref()
+                            .is_some_and(cua_driver_core::session::has_session_activity);
                     ttl_expired.then_some(sid)
                 })
                 .collect()
@@ -419,7 +418,7 @@ impl SpaceManager {
             .displays
             .iter()
             .flat_map(|display| &display.spaces)
-            .filter(|space| space.raw_type == 4)
+            .filter(|space| matches!(space.raw_type, 4 | 5))
             .map(|space| space.space_id)
             .collect();
         let known = memberships
@@ -471,7 +470,9 @@ impl SpaceManager {
                     req.target_space_id
                 ))
             })?;
-        if target_space.raw_type == 4 && target_space.fullscreen_window_id != Some(win.window_id) {
+        if matches!(target_space.raw_type, 4 | 5)
+            && target_space.fullscreen_window_id != Some(win.window_id)
+        {
             return Err(SpaceError::InvalidTarget(format!(
                 "space_id {} is an exclusive FullScreen Space owned by window {:?}; move to a desktop or virtual_display Space instead.",
                 req.target_space_id, target_space.fullscreen_window_id
@@ -700,10 +701,14 @@ impl SpaceManager {
         if !snap.available || snap.displays.is_empty() {
             return Err(SpaceError::Unavailable);
         }
+        let main_display = core_graphics::display::CGDisplay::main().id;
         let fallback_display = snap
             .displays
             .iter()
-            .filter(|d| !d.is_virtual_agent_display)
+            .filter(|d| {
+                !d.is_virtual_agent_display
+                    && lifecycle::managed_display_id(&d.display_id) == Some(main_display)
+            })
             .flat_map(|d| d.spaces.iter())
             .find(|s| s.raw_type == 0 && s.space_id != space_id)
             .map(|s| (s.space_id, s.display_id.as_str()));
