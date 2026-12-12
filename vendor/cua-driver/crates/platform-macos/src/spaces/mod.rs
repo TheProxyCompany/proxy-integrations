@@ -41,6 +41,12 @@ enum Teardown {
     OwnerCleanup,
 }
 
+enum Removal {
+    VirtualConfirmed,
+    VirtualUnconfirmed,
+    NonVirtual,
+}
+
 fn display_bounds(identifier: &str) -> Option<[f64; 4]> {
     let rect =
         core_graphics::display::CGDisplay::new(lifecycle::managed_display_id(identifier)?).bounds();
@@ -853,8 +859,12 @@ impl SpaceManager {
         let space_removed = poll_space_absent(space_id, managed_display, timeout_ms);
         let evacuated_window_ids = lifecycle::verify_evacuated_windows(
             evacuated,
-            fallback_display.and_then(|(_, display)| display_bounds(display)),
-            space_removed && managed_display.is_some(),
+            fallback_display.map(|(_, display)| display),
+            match (managed_display, space_removed) {
+                (Some(_), true) => Removal::VirtualConfirmed,
+                (Some(_), false) => Removal::VirtualUnconfirmed,
+                (None, _) => Removal::NonVirtual,
+            },
             &mut unverified,
         );
         let verified = space_removed

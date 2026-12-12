@@ -22,7 +22,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::types::resolve_target_window;
-use super::{CreateSpaceOptions, CreatedSpaceInfo, SpaceError, SpaceManager};
+use super::{CreateSpaceOptions, CreatedSpaceInfo, Removal, SpaceError, SpaceManager};
 use crate::ax::window_lookup::{copy_ax_windows_including_until, set_ax_timeout, timeout_seconds};
 
 pub(super) type CopyManagedDisplaySpacesFn = unsafe extern "C" fn(u32) -> *const c_void;
@@ -862,26 +862,28 @@ fn settle_evacuated_windows(windows: &mut [EvacuatedWindow], display: [f64; 4]) 
 
 pub(super) fn verify_evacuated_windows(
     mut windows: Vec<EvacuatedWindow>,
-    display: Option<[f64; 4]>,
-    after_disconnect: bool,
+    fallback_display: Option<&str>,
+    removal: Removal,
     unverified: &mut Vec<u32>,
 ) -> Vec<u32> {
-    let final_snapshot = display
-        .filter(|_| after_disconnect && !windows.is_empty())
-        .map(|bounds| {
-            settle_evacuated_windows(&mut windows, bounds);
-            crate::windows::all_windows_any_layer()
-        });
+    let Some(bounds) = fallback_display
+        .filter(|_| !windows.is_empty() && !matches!(removal, Removal::VirtualUnconfirmed))
+        .and_then(super::display_bounds)
+    else {
+        unverified.extend(windows.into_iter().map(|window| window.id));
+        return Vec::new();
+    };
+    let settle = matches!(removal, Removal::VirtualConfirmed);
+    if settle {
+        settle_evacuated_windows(&mut windows, bounds);
+    }
+    let snapshot = crate::windows::all_windows_any_layer();
     let mut verified = Vec::new();
     for window in windows {
-        let placed = match (&final_snapshot, display) {
-            (Some(snapshot), _) => {
-                window.unchanged_polls >= 4
-                    && window.last_frame.is_some()
-                    && window.frame_in(snapshot) == window.last_frame
-            }
-            (None, Some(bounds)) => super::place_window(window.pid, window.id, bounds).is_ok(),
-            _ => false,
+        let placed = match window.frame_in(&snapshot) {
+            Some(rect) if settle => window.unchanged_polls >= 4 && window.last_frame == Some(rect),
+            Some(rect) => super::geometry::contains(bounds, rect),
+            None => false,
         };
         if placed {
             verified.push(window.id);
