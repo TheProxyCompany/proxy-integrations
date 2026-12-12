@@ -868,11 +868,7 @@ fn settle_evacuated_windows(
         let now = Instant::now();
         if now >= earliest_settle {
             observed_after_settle = true;
-            let settled = windows.iter().all(|window| {
-                window.stable_polls >= 4
-                    || (now >= clamp_deadline && window.clamp_budget <= Duration::from_millis(1))
-            });
-            if settled {
+            if windows.iter().all(|window| window.stable_polls >= 4) {
                 break;
             }
         }
