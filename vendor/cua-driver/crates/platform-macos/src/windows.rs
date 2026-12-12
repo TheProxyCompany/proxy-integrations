@@ -172,13 +172,16 @@ pub(crate) fn prefer_layer0(windows: &mut Vec<WindowInfo>) {
 /// `get_window_state` tell "no such window" apart from "exists, but is not a
 /// layer-0 window" (issue #2237).
 pub(crate) fn all_windows_any_layer() -> Vec<WindowInfo> {
+    all_windows_any_layer_snapshot().windows
+}
+
+pub(crate) fn all_windows_any_layer_snapshot() -> WindowEnumeration {
     enumerate_windows(
         kCGWindowListExcludeDesktopElements,
         LayerFilter::AnyLayer,
         None,
         false,
     )
-    .windows
 }
 
 /// Which CGWindow layers an enumeration admits.

@@ -276,7 +276,7 @@ pub(super) fn create_virtual_display_space(
         }
     };
     if let Some(sid) = previous {
-        if !SpaceManager::destroy_locked(sid, super::Teardown::Requested)?.verified {
+        if !SpaceManager::destroy_locked(sid, super::Teardown::Resize)?.verified {
             return Err(SpaceError::OperationFailed(format!(
                 "Could not verify Space {sid} removal and window evacuation before resizing"
             )));
@@ -371,7 +371,7 @@ pub(super) fn create_virtual_display_space(
     let deadline = Instant::now() + Duration::from_millis(800);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
-        let snap = SpaceManager::list_spaces(None);
+        let snap = SpaceManager::list_spaces_without_windows();
         if let Some(d) = snap
             .displays
             .iter()
@@ -781,7 +781,7 @@ pub(super) fn poll_active_space(target: u64, timeout_ms: u64) -> bool {
 
 pub(super) fn poll_space_absent(space_id: u64, display_id: Option<u32>, deadline: Instant) -> bool {
     while Instant::now() < deadline {
-        let snap = SpaceManager::list_spaces(None);
+        let snap = SpaceManager::list_spaces_without_windows();
         let exists = snap
             .displays
             .iter()
@@ -801,12 +801,14 @@ pub(super) fn poll_space_absent(space_id: u64, display_id: Option<u32>, deadline
     false
 }
 
-#[derive(Default)]
 pub(super) struct EvacuatedWindow {
     pid: i32,
     pub(super) id: u32,
     last_frame: Option<[f64; 4]>,
-    unchanged_polls: u32,
+    last_clamped_frame: Option<[f64; 4]>,
+    stable_polls: u32,
+    clamp_budget: Duration,
+    clamp_rejected: bool,
 }
 
 impl EvacuatedWindow {
@@ -814,21 +816,25 @@ impl EvacuatedWindow {
         Self {
             pid,
             id,
-            ..Self::default()
+            last_frame: None,
+            last_clamped_frame: None,
+            stable_polls: 0,
+            clamp_budget: Duration::from_millis(100),
+            clamp_rejected: false,
         }
     }
 
-    fn observe(&mut self, frame: Option<[f64; 4]>, display: [f64; 4], deadline: Instant) {
+    fn observe(&mut self, frame: Option<[f64; 4]>, display: [f64; 4]) {
         let contained = frame.filter(|rect| super::geometry::contains(display, *rect));
-        self.unchanged_polls = if contained.is_some() && self.last_frame == contained {
-            self.unchanged_polls + 1
-        } else {
-            0
+        if contained.is_some() {
+            self.last_clamped_frame = None;
+        }
+        self.stable_polls = match contained {
+            Some(_) if self.last_frame == contained => self.stable_polls + 1,
+            Some(_) => 1,
+            None => 0,
         };
         self.last_frame = contained;
-        if let (Some(rect), None) = (frame, contained) {
-            let _ = super::clamp_window_frame(self.pid, self.id, rect, display, Some(deadline));
-        }
     }
 
     fn frame_in(&self, snapshot: &[crate::windows::WindowInfo]) -> Option<[f64; 4]> {
@@ -840,37 +846,62 @@ impl EvacuatedWindow {
     }
 }
 
-fn settle_evacuated_windows(windows: &mut [EvacuatedWindow], display: [f64; 4], deadline: Instant) {
+fn settle_evacuated_windows(
+    windows: &mut [EvacuatedWindow],
+    display: [f64; 4],
+    deadline: Instant,
+) -> bool {
     let start = Instant::now();
-    let min_settle = Duration::from_millis(300);
-    if deadline.saturating_duration_since(start) < min_settle {
-        return;
-    }
-    let hard_deadline = deadline.min(start + Duration::from_millis(500));
+    let earliest_settle = start + Duration::from_millis(300);
+    let clamp_deadline = deadline.min(start + Duration::from_millis(500));
     let interval = Duration::from_millis(15);
-    let multiple_windows = windows.len() > 1;
-    while Instant::now() < hard_deadline {
-        let snapshot = crate::windows::all_windows_any_layer();
+    let mut observed_after_settle = false;
+    while Instant::now() < deadline {
+        let snapshot = crate::windows::all_windows_any_layer_snapshot();
+        if !snapshot.list_available {
+            std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
+            continue;
+        }
         for window in windows.iter_mut() {
-            let now = Instant::now();
-            if now >= hard_deadline {
-                break;
-            }
-            let deadline = if multiple_windows {
-                hard_deadline.min(now + interval)
-            } else {
-                hard_deadline
-            };
-            window.observe(window.frame_in(&snapshot), display, deadline);
+            window.observe(window.frame_in(&snapshot.windows), display);
         }
         let now = Instant::now();
-        let settled = now.duration_since(start) >= min_settle
-            && windows.iter().all(|window| window.unchanged_polls >= 4);
-        if settled || now >= hard_deadline {
-            break;
+        if now >= earliest_settle {
+            observed_after_settle = true;
+            let settled = windows.iter().all(|window| {
+                window.stable_polls >= 4
+                    || (now >= clamp_deadline && window.clamp_budget <= Duration::from_millis(1))
+            });
+            if settled {
+                break;
+            }
         }
-        std::thread::sleep(interval.min(hard_deadline - now));
+        for window in windows.iter_mut().filter(|window| {
+            window.last_frame.is_none()
+                && !window.clamp_rejected
+                && window.clamp_budget > Duration::from_millis(1)
+        }) {
+            let now = Instant::now();
+            if now >= clamp_deadline {
+                break;
+            }
+            let Some(rect) = window.frame_in(&snapshot.windows) else {
+                continue;
+            };
+            if window.last_clamped_frame == Some(rect) {
+                continue;
+            }
+            let end = clamp_deadline.min(now + window.clamp_budget);
+            window.last_clamped_frame = Some(rect);
+            window.clamp_rejected = !matches!(
+                super::clamp_window_frame(window.pid, window.id, rect, display, Some(end)),
+                Ok(true)
+            );
+            window.clamp_budget = window.clamp_budget.saturating_sub(now.elapsed());
+        }
+        std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
     }
+    observed_after_settle
 }
 
 pub(super) fn verify_evacuated_windows(
@@ -888,17 +919,19 @@ pub(super) fn verify_evacuated_windows(
         return Vec::new();
     };
     let settle = matches!(removal, Removal::VirtualConfirmed);
-    if settle {
-        settle_evacuated_windows(&mut windows, bounds, deadline);
-    }
-    let snapshot = crate::windows::all_windows_any_layer();
+    let observed = if settle {
+        settle_evacuated_windows(&mut windows, bounds, deadline)
+    } else {
+        let snapshot = crate::windows::all_windows_any_layer();
+        for window in &mut windows {
+            window.observe(window.frame_in(&snapshot), bounds);
+        }
+        true
+    };
     let mut verified = Vec::new();
     for window in windows {
-        let placed = match window.frame_in(&snapshot) {
-            Some(rect) if settle => window.unchanged_polls >= 4 && window.last_frame == Some(rect),
-            Some(rect) => super::geometry::contains(bounds, rect),
-            None => false,
-        };
+        let placed =
+            observed && window.last_frame.is_some() && (!settle || window.stable_polls >= 4);
         if placed {
             verified.push(window.id);
         } else {

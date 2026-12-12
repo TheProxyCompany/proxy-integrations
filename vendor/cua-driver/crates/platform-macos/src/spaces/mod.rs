@@ -30,16 +30,19 @@ use lifecycle::{
     copy_managed_spaces_fn, create_fullscreen_window_space, create_mission_control_desktop_space,
     create_virtual_display_space, is_pid_alive, move_windows_fn, poll_active_space,
     poll_space_absent, poll_window_in_space, registry, send_ctrl_arrow_hid, session_keys_match,
-    set_ax_window_fullscreen, set_current_space_fn, sym_fn, EvacuatedWindow, ShowHideSpacesFn,
-    SpaceDestroyFn,
+    set_ax_window_fullscreen, set_current_space_fn, sym_fn, ShowHideSpacesFn, SpaceDestroyFn,
 };
-use placement::{clamp_window_frame, nudge_window_into_display, place_window};
+use placement::{
+    clamp_window_frame, evacuate_window, nudge_window_into_display, place_window, EvacuationTarget,
+    WindowEvacuation,
+};
 use types::{cf_u64_array, parse_display_spaces, post_sls_window_move, resolve_target_window};
 
 pub struct SpaceManager;
 
 enum Teardown {
     Requested,
+    Resize,
     OwnerCleanup,
 }
 
@@ -283,6 +286,17 @@ impl SpaceManager {
     }
 
     pub fn list_spaces(session_key: Option<&str>) -> ManagedSpacesSnapshot {
+        Self::list_spaces_inner(session_key, true)
+    }
+
+    pub(super) fn list_spaces_without_windows() -> ManagedSpacesSnapshot {
+        Self::list_spaces_inner(None, false)
+    }
+
+    fn list_spaces_inner(
+        session_key: Option<&str>,
+        include_windows: bool,
+    ) -> ManagedSpacesSnapshot {
         let session_bound_space_id = session_key.and_then(Self::session_space);
         let (Some(cid), Some(copy_fn)) = (
             crate::input::skylight::main_connection_id(),
@@ -299,11 +313,16 @@ impl SpaceManager {
         };
 
         let active_space_id = crate::input::skylight::get_active_space();
-        let inventory = crate::windows::all_windows_with_space_snapshot();
-        let all_wins = inventory.windows;
+        let (all_wins, window_inventory_complete) = if include_windows {
+            let inventory = crate::windows::all_windows_with_space_snapshot();
+            (
+                inventory.windows,
+                inventory.list_available && inventory.space_membership_complete,
+            )
+        } else {
+            (Vec::new(), false)
+        };
         let own_pid = std::process::id() as i32;
-        let window_inventory_complete =
-            inventory.list_available && inventory.space_membership_complete;
         let vmap: HashMap<u64, (u32, Option<String>)> = registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -693,8 +712,6 @@ impl SpaceManager {
     ) -> Result<DestroySpaceOutcome, SpaceError> {
         let cid = crate::input::skylight::main_connection_id().ok_or(SpaceError::Unavailable)?;
         let start = Instant::now();
-        let evacuation_deadline = start + Duration::from_millis(500);
-        let teardown_deadline = start + Duration::from_secs(2);
         let snap = Self::list_spaces(None);
         if !snap.available || snap.displays.is_empty() {
             return Err(SpaceError::Unavailable);
@@ -729,7 +746,7 @@ impl SpaceManager {
                 || managed_display
                     .is_some_and(|id| lifecycle::is_display_active(id) == Some(false)));
         let retain_on_failure =
-            matches!(teardown, Teardown::Requested) && managed_display.is_some();
+            !matches!(teardown, Teardown::OwnerCleanup) && managed_display.is_some();
         if retain_on_failure && !window_inventory_complete {
             return Err(SpaceError::OperationFailed(format!(
                 "Space {space_id} retained: window inventory is incomplete"
@@ -739,6 +756,9 @@ impl SpaceManager {
         let mut unverified = Vec::new();
         let mut failed = Vec::new();
         let mut skipped = Vec::new();
+        let evacuation_start = Instant::now();
+        let mut ax_budget = Duration::from_millis(500);
+        let move_deadline = evacuation_start + Duration::from_secs(2);
         if let Some(ref info) = target_info {
             let mut remaining_candidates = info
                 .windows
@@ -754,48 +774,26 @@ impl SpaceManager {
                     failed.push(w.window_id);
                     continue;
                 };
-                let now = Instant::now();
-                let window_ax_deadline = now
-                    + evacuation_deadline.saturating_duration_since(now)
-                        / u32::try_from(remaining_candidates).unwrap_or(u32::MAX);
-                remaining_candidates -= 1;
-                if let Some(bounds) = dest_bounds.filter(|_| Instant::now() < window_ax_deadline) {
-                    let _ = nudge_window_into_display(
-                        w.pid,
-                        w.window_id,
-                        bounds,
-                        Some(window_ax_deadline),
-                    );
-                }
-                if let Err(err) = post_sls_window_move(
+                let target = EvacuationTarget {
                     cid,
-                    w.window_id,
+                    space_id,
                     dest_sid,
-                    &[space_id],
-                    Some(teardown_deadline),
-                ) {
-                    tracing::warn!(
-                        space_id,
-                        window_id = w.window_id,
-                        error = %err,
-                        "Could not evacuate window before virtual display release"
-                    );
-                    failed.push(w.window_id);
-                    continue;
+                    dest_bounds,
+                    move_deadline,
+                };
+                match evacuate_window(&target, w, &mut ax_budget, remaining_candidates) {
+                    WindowEvacuation::Placed(window) => evacuated.push(window),
+                    WindowEvacuation::UnverifiedPlacement(id) => unverified.push(id),
+                    WindowEvacuation::Failed(id) => failed.push(id),
                 }
-                if dest_bounds.is_some_and(|bounds| {
-                    Instant::now() < window_ax_deadline
-                        && place_window(w.pid, w.window_id, bounds, Some(window_ax_deadline))
-                            .is_ok()
-                }) {
-                    evacuated.push(EvacuatedWindow::new(w.pid, w.window_id));
-                } else {
-                    unverified.push(w.window_id);
-                }
+                remaining_candidates = remaining_candidates.saturating_sub(1);
             }
         }
 
-        if retain_on_failure && (!failed.is_empty() || !unverified.is_empty()) {
+        if retain_on_failure
+            && (!failed.is_empty()
+                || (matches!(teardown, Teardown::Resize) && !unverified.is_empty()))
+        {
             return Ok(DestroySpaceOutcome {
                 space_id,
                 space_removed: false,
@@ -828,7 +826,7 @@ impl SpaceManager {
                 info.fullscreen_pid,
                 info.fullscreen_window_id,
             ) {
-                let _ = set_ax_window_fullscreen(fpid, fwid, false, Some(teardown_deadline));
+                let _ = set_ax_window_fullscreen(fpid, fwid, false, Some(move_deadline));
                 ("exit_fullscreen_window", 1500)
             } else {
                 if let Some(destroy_fn) =
@@ -839,11 +837,19 @@ impl SpaceManager {
                 ("SLSSpaceDestroy", 400)
             }
         };
+        let removal_start = Instant::now();
+        let removal_deadline = removal_start + Duration::from_millis(timeout_ms);
         let space_removed = poll_space_absent(
             space_id,
             managed_display,
-            teardown_deadline.min(Instant::now() + Duration::from_millis(timeout_ms)),
+            if managed_display.is_some() {
+                removal_deadline
+            } else {
+                removal_deadline.min(move_deadline)
+            },
         );
+        let verification_start = Instant::now();
+        let verification_deadline = verification_start + Duration::from_millis(1200);
         let evacuated_window_ids = lifecycle::verify_evacuated_windows(
             evacuated,
             fallback_display.map(|(_, display)| display),
@@ -852,9 +858,13 @@ impl SpaceManager {
                 (Some(_), false) => Removal::VirtualUnconfirmed,
                 (None, _) => Removal::NonVirtual,
             },
-            teardown_deadline,
+            verification_deadline,
             &mut unverified,
         );
+        tracing::debug!(space_id, ?method, inventory = ?(evacuation_start - start),
+            evacuate_and_release = ?(removal_start - evacuation_start),
+            removal_poll = ?(verification_start - removal_start),
+            placement_verification = ?verification_start.elapsed(), "Space teardown timing");
         let verified = space_removed
             && window_inventory_complete
             && failed.is_empty()
