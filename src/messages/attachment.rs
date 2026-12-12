@@ -10,7 +10,20 @@ pub(super) struct Attachment {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) use native::{stage, validate_attachment};
+pub(super) use native::{review_bytes, stage_reviewed, validate_attachment};
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn stage_reviewed(
+    _: &Path,
+    _: &str,
+    _: &str,
+    _: &str,
+) -> io::Result<(PathBuf, SentAttachment)> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Messages attachments require macOS",
+    ))
+}
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn validate_attachment(_: &Path) -> Result<Attachment, MessagesError> {
@@ -20,7 +33,7 @@ pub(super) fn validate_attachment(_: &Path) -> Result<Attachment, MessagesError>
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn stage(_: &mut Attachment) -> io::Result<PathBuf> {
+pub(super) fn review_bytes(_: &mut Attachment) -> io::Result<(String, &'static str, Vec<u8>)> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Messages attachments require macOS",
@@ -94,7 +107,10 @@ mod native {
         let mut header = [0; 12];
         file.rewind()?;
         let count = file.read(&mut header)?;
-        let header = &header[..count];
+        header_media_type(&header[..count], path)
+    }
+
+    fn header_media_type(header: &[u8], path: &Path) -> io::Result<&'static str> {
         let extension = path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -186,13 +202,78 @@ mod native {
         }
     }
 
-    pub(in crate::messages) fn stage(attachment: &mut Attachment) -> io::Result<PathBuf> {
-        let home = dirs::home_dir()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Home directory unavailable"))?;
-        stage_in(attachment, &home.join("Library/Messages/.proxy-staging"))
+    pub(in crate::messages) fn review_bytes(
+        attachment: &mut Attachment,
+    ) -> io::Result<(String, &'static str, Vec<u8>)> {
+        let receipt = &attachment.receipt;
+        let filename = importable_file_name(&receipt.path, receipt.mime_type);
+        attachment.file.rewind()?;
+        let mut bytes = Vec::with_capacity(receipt.size_bytes as usize);
+        (&mut attachment.file)
+            .take(MAX_ATTACHMENT_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != receipt.size_bytes
+            || header_media_type(&bytes, &filename)? != receipt.mime_type
+        {
+            return Err(io::Error::other("Attachment changed before review"));
+        }
+        let filename = filename
+            .into_os_string()
+            .into_string()
+            .map_err(|_| io::Error::other("Invalid attachment name"))?;
+        Ok((filename, receipt.mime_type, bytes))
     }
 
-    pub(super) fn stage_in(attachment: &mut Attachment, root: &Path) -> io::Result<PathBuf> {
+    fn staging_root() -> io::Result<PathBuf> {
+        let home = dirs::home_dir()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Home directory unavailable"))?;
+        Ok(home.join("Library/Messages/.proxy-staging"))
+    }
+
+    pub(in crate::messages) fn stage_reviewed(
+        source: &Path,
+        filename: &str,
+        expected_mime: &str,
+        digest: &str,
+    ) -> io::Result<(PathBuf, SentAttachment)> {
+        let name = Path::new(filename);
+        if name.file_name() != Some(name.as_os_str()) {
+            return Err(io::Error::other("Invalid attachment name"));
+        }
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(source)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || !(1..=MAX_ATTACHMENT_BYTES).contains(&metadata.len())
+        {
+            return Err(io::Error::other("The reviewed attachment is unavailable"));
+        }
+        let mime_type = media_type(&mut file, name)?;
+        if mime_type != expected_mime {
+            return Err(io::Error::other(
+                "Attachment differs from the reviewed copy",
+            ));
+        }
+        let mut attachment = Attachment {
+            file,
+            receipt: SentAttachment {
+                path: name.into(),
+                mime_type,
+                size_bytes: metadata.len(),
+            },
+        };
+        let staged = stage_in(&mut attachment, &staging_root()?, Some(digest))?;
+        Ok((staged, attachment.receipt))
+    }
+
+    pub(super) fn stage_in(
+        attachment: &mut Attachment,
+        root: &Path,
+        expected_digest: Option<&str>,
+    ) -> io::Result<PathBuf> {
         if let Err(err) = DirBuilder::new().recursive(true).mode(0o700).create(root) {
             if err.kind() == io::ErrorKind::PermissionDenied {
                 return Err(io::Error::new(
@@ -259,6 +340,18 @@ mod native {
                     io::ErrorKind::InvalidData,
                     "Attachment changed during staging",
                 ));
+            }
+            if let Some(expected) = expected_digest {
+                use sha2::{Digest, Sha256};
+                output.rewind()?;
+                let mut hash = Sha256::new();
+                if io::copy(&mut output.take(MAX_ATTACHMENT_BYTES + 1), &mut hash)? != copied
+                    || hex::encode(hash.finalize()) != expected
+                {
+                    return Err(io::Error::other(
+                        "Attachment differs from the reviewed copy",
+                    ));
+                }
             }
             attachment.receipt.size_bytes = copied;
             Ok(dest)

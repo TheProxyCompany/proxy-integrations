@@ -3,14 +3,14 @@
 //! read again to confirm the outgoing row landed in that chat.
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use super::attachment::{stage, validate_attachment, Attachment};
+use super::attachment::{review_bytes, validate_attachment, Attachment};
 use super::{MessagesError, MessagesStore};
 
 const MAX_TEXT_CHARS: usize = 10_000;
@@ -70,10 +70,33 @@ pub struct SendReceipt {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
     Chat { row_id: i64, guid: String },
     Participant(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewedMessage {
+    pub target: Target,
+    pub text: Option<String>,
+    pub attachment: Option<ReviewedAttachment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewedAttachment {
+    pub filename: String,
+    pub mime_type: String,
+    pub reference: String,
+}
+
+impl ReviewedMessage {
+    pub fn recipient(&self) -> &str {
+        match &self.target {
+            Target::Chat { guid, .. } => guid,
+            Target::Participant(handle) => handle,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -84,17 +107,62 @@ struct Validated {
 }
 
 impl MessagesStore {
-    pub fn send(&self, request: SendRequest) -> Result<SendReceipt, MessagesError> {
+    pub fn prepare_send(
+        &self,
+        request: SendRequest,
+        snapshot: impl FnOnce(&Path, &str, &[u8]) -> Result<String, MessagesError>,
+    ) -> Result<ReviewedMessage, MessagesError> {
         let mut request = validate(request)?;
         let conn = self.open()?;
         let target = resolve_target(&conn, &request.recipient)?;
+        let attachment = request
+            .attachment
+            .as_mut()
+            .map(|attachment| {
+                let (filename, mime_type, bytes) = review_bytes(attachment)?;
+                let reference = snapshot(Path::new(&filename), mime_type, &bytes)?;
+                Ok::<_, MessagesError>(ReviewedAttachment {
+                    filename,
+                    mime_type: mime_type.into(),
+                    reference,
+                })
+            })
+            .transpose()?;
+        Ok(ReviewedMessage {
+            target,
+            text: request.text,
+            attachment,
+        })
+    }
+
+    pub fn deliver_reviewed(
+        &self,
+        request: &ReviewedMessage,
+        source: Option<(&Path, &str)>,
+    ) -> Result<SendReceipt, MessagesError> {
+        let staged = match (&request.attachment, source) {
+            (Some(attachment), Some((path, digest))) => Some(super::attachment::stage_reviewed(
+                path,
+                &attachment.filename,
+                &attachment.mime_type,
+                digest,
+            )?),
+            (None, None) => None,
+            _ => {
+                return Err(MessagesError::InvalidArgument(
+                    "The reviewed attachment is unavailable".into(),
+                ))
+            }
+        };
+        let conn = self.open()?;
+        let target = &request.target;
         let chat_guid = match &target {
             Target::Chat { guid, .. } => Some(guid.clone()),
             Target::Participant(_) => None,
         };
         let mut receipt = SendReceipt {
             success: false,
-            recipient: request.recipient.clone(),
+            recipient: request.recipient().to_owned(),
             chat_guid,
             transport: "Messages",
             status: "not_sent",
@@ -111,10 +179,7 @@ impl MessagesStore {
             delivery_status: "unconfirmed",
             message_row_ids: Vec::new(),
             retry_safe: false,
-            attachment: request
-                .attachment
-                .as_ref()
-                .map(|attachment| attachment.receipt.clone()),
+            attachment: staged.as_ref().map(|(_, receipt)| receipt.clone()),
             error: None,
         };
 
@@ -125,7 +190,7 @@ impl MessagesStore {
                 Target::Chat { .. } => TEXT_TO_CHAT,
                 Target::Participant(_) => TEXT_TO_PARTICIPANT,
             };
-            if let Err(error) = send_with_messages(script, text, &target) {
+            if let Err(error) = send_with_messages(script, text, target) {
                 receipt.text_status = "unknown";
                 receipt.status = "unknown";
                 receipt.error = Some(error);
@@ -133,25 +198,12 @@ impl MessagesStore {
             }
             receipt.text_status = "sent";
         }
-        if let Some(attachment) = &mut request.attachment {
-            let staged = match stage(attachment) {
-                Ok(staged) => staged,
-                Err(error) => {
-                    receipt.status = if receipt.text_status == "sent" {
-                        "partial_failure"
-                    } else {
-                        "not_sent"
-                    };
-                    receipt.error = Some(error.to_string());
-                    return Ok(receipt);
-                }
-            };
-            receipt.attachment = Some(attachment.receipt.clone());
+        if let Some((staged, _)) = staged {
             let script = match target {
                 Target::Chat { .. } => FILE_TO_CHAT,
                 Target::Participant(_) => FILE_TO_PARTICIPANT,
             };
-            if let Err(error) = send_with_messages(script, &staged.to_string_lossy(), &target) {
+            if let Err(error) = send_with_messages(script, &staged.to_string_lossy(), target) {
                 receipt.attachment_status = "unknown";
                 receipt.status = if receipt.text_status == "sent" {
                     "partial_failure"
@@ -166,7 +218,7 @@ impl MessagesStore {
 
         let expect_text = request.text.is_some();
         let expect_attachment = request.attachment.is_some();
-        match confirm(&conn, &target, baseline, expect_text, expect_attachment) {
+        match confirm(&conn, target, baseline, expect_text, expect_attachment) {
             Ok(rows) => finalize_receipt(&mut receipt, &rows, expect_text, expect_attachment),
             Err(error) => {
                 receipt.success = false;
@@ -263,18 +315,16 @@ fn send_with_messages(script: &str, payload: &str, target: &Target) -> Result<()
         Target::Chat { guid, .. } => guid.as_str(),
         Target::Participant(handle) => handle.as_str(),
     };
-    match run_osascript(script, payload, address) {
-        Err(error) if error.contains("-1728") => {
-            if let Target::Chat { guid, .. } = target {
-                // Messages.app sometimes lists a group chat with the other polarity.
-                let flipped = flip_polarity(guid);
-                if flipped != *guid {
-                    return run_osascript(script, payload, &flipped);
-                }
+    match (run_osascript(script, payload, address), target) {
+        (Err(error), Target::Chat { guid, .. }) if error.contains("-1728") => {
+            let flipped = flip_polarity(guid);
+            if flipped != *guid {
+                run_osascript(script, payload, &flipped)
+            } else {
+                Err(error)
             }
-            Err(error)
         }
-        result => result,
+        (result, _) => result,
     }
 }
 

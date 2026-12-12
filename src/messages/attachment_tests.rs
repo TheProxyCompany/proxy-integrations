@@ -21,7 +21,7 @@ fn staging_keeps_the_selected_file_when_the_album_is_replaced() {
     fs::rename(&album, scratch.path().join("Archive")).unwrap();
     fs::create_dir(&album).unwrap();
     fs::write(&photo, b"\x89PNGreplacement").unwrap();
-    let staged = stage_in(&mut selected, &scratch.path().join("Staging")).unwrap();
+    let staged = stage_in(&mut selected, &scratch.path().join("Staging"), None).unwrap();
     assert_eq!(fs::read(&staged).unwrap(), original);
     assert_eq!(selected.receipt.size_bytes, original.len() as u64);
     assert_eq!(
