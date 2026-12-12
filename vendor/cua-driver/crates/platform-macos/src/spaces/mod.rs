@@ -23,14 +23,14 @@ use core_foundation::{
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lifecycle::{
     copy_managed_spaces_fn, create_fullscreen_window_space, create_mission_control_desktop_space,
     create_virtual_display_space, is_pid_alive, move_windows_fn, poll_active_space,
     poll_space_absent, poll_window_in_space, registry, send_ctrl_arrow_hid, session_keys_match,
-    set_ax_window_frame, set_ax_window_fullscreen, set_current_space_fn, sym_fn, ShowHideSpacesFn,
-    SpaceDestroyFn,
+    set_ax_window_frame_until, set_ax_window_fullscreen, set_current_space_fn, sym_fn,
+    EvacuatedWindow, ShowHideSpacesFn, SpaceDestroyFn,
 };
 use types::{cf_u64_array, parse_display_spaces, post_sls_window_move, resolve_target_window};
 
@@ -52,21 +52,37 @@ fn display_bounds(identifier: &str) -> Option<[f64; 4]> {
     ])
 }
 
-fn nudge_window_into_display(pid: i32, wid: u32, display: [f64; 4]) -> Result<bool, SpaceError> {
-    let frame = crate::windows::window_bounds_by_id(wid).ok_or_else(|| {
-        SpaceError::OperationFailed(format!("No bounds available for window {wid}"))
-    })?;
-    if geometry::contains(display, [frame.x, frame.y, frame.width, frame.height]) {
-        return Ok(true);
-    }
-    let [left, top, width, height] = geometry::clamped_frame(frame.width, frame.height, display)
+fn window_frame(wid: u32) -> Option<[f64; 4]> {
+    crate::windows::window_bounds_by_id(wid).map(|rect| [rect.x, rect.y, rect.width, rect.height])
+}
+
+fn clamp_window_frame(
+    pid: i32,
+    wid: u32,
+    rect: [f64; 4],
+    display: [f64; 4],
+    deadline: Option<Instant>,
+) -> Result<(), SpaceError> {
+    let [_, _, old_width, old_height] = rect;
+    let [left, top, width, height] = geometry::clamped_frame(old_width, old_height, display)
         .ok_or_else(|| {
             SpaceError::OperationFailed(format!(
                 "Invalid display or window bounds for window {wid}"
             ))
         })?;
-    let size = (frame.width != width || frame.height != height).then_some((width, height));
-    set_ax_window_frame(pid, wid, left, top, size);
+    let size = (old_width != width || old_height != height).then_some((width, height));
+    set_ax_window_frame_until(pid, wid, left, top, size, deadline);
+    Ok(())
+}
+
+fn nudge_window_into_display(pid: i32, wid: u32, display: [f64; 4]) -> Result<bool, SpaceError> {
+    let rect = window_frame(wid).ok_or_else(|| {
+        SpaceError::OperationFailed(format!("No bounds available for window {wid}"))
+    })?;
+    if geometry::contains(display, rect) {
+        return Ok(true);
+    }
+    clamp_window_frame(pid, wid, rect, display, None)?;
     Ok(false)
 }
 
@@ -75,9 +91,7 @@ fn place_window(pid: i32, wid: u32, display: [f64; 4]) -> Result<(), SpaceError>
         return Ok(());
     }
     for _ in 0..10 {
-        if crate::windows::window_bounds_by_id(wid).is_some_and(|actual| {
-            geometry::contains(display, [actual.x, actual.y, actual.width, actual.height])
-        }) {
+        if window_frame(wid).is_some_and(|rect| geometry::contains(display, rect)) {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -743,10 +757,11 @@ impl SpaceManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .virtual_spaces
             .get(&space_id)
-            .map(|entry| core_graphics::display::CGDisplay::new(entry.cg_display_id));
+            .map(|entry| entry.cg_display_id);
         let window_inventory_complete = snap.window_inventory_complete
             && (target_info.is_some()
-                || managed_display.is_some_and(|display| !display.is_active()));
+                || managed_display
+                    .is_some_and(|id| lifecycle::is_display_active(id) == Some(false)));
         let retain_on_failure =
             matches!(teardown, Teardown::Requested) && managed_display.is_some();
         if retain_on_failure && !window_inventory_complete {
@@ -784,7 +799,7 @@ impl SpaceManager {
                 if dest_bounds
                     .is_some_and(|bounds| place_window(w.pid, w.window_id, bounds).is_ok())
                 {
-                    evacuated.push(w.window_id);
+                    evacuated.push(EvacuatedWindow::new(w.pid, w.window_id));
                 } else {
                     unverified.push(w.window_id);
                 }
@@ -796,7 +811,7 @@ impl SpaceManager {
                 space_id,
                 space_removed: false,
                 window_inventory_complete,
-                evacuated_window_ids: evacuated,
+                evacuated_window_ids: evacuated.into_iter().map(|window| window.id).collect(),
                 unverified_placement_window_ids: unverified,
                 failed_evacuation_window_ids: failed,
                 multi_space_skipped_window_ids: skipped,
@@ -835,21 +850,13 @@ impl SpaceManager {
                 ("SLSSpaceDestroy", 400)
             }
         };
-        let space_removed = poll_space_absent(space_id, timeout_ms);
-        if !evacuated.is_empty() {
-            let final_bounds = fallback_display.and_then(|(_, display)| display_bounds(display));
-            evacuated.retain(|&window_id| {
-                let fits = final_bounds
-                    .zip(crate::windows::window_bounds_by_id(window_id))
-                    .is_some_and(|(bounds, rect)| {
-                        geometry::contains(bounds, [rect.x, rect.y, rect.width, rect.height])
-                    });
-                if !fits {
-                    unverified.push(window_id);
-                }
-                fits
-            });
-        }
+        let space_removed = poll_space_absent(space_id, managed_display, timeout_ms);
+        let evacuated_window_ids = lifecycle::verify_evacuated_windows(
+            evacuated,
+            fallback_display.and_then(|(_, display)| display_bounds(display)),
+            space_removed && managed_display.is_some(),
+            &mut unverified,
+        );
         let verified = space_removed
             && window_inventory_complete
             && failed.is_empty()
@@ -858,7 +865,7 @@ impl SpaceManager {
             space_id,
             space_removed,
             window_inventory_complete,
-            evacuated_window_ids: evacuated,
+            evacuated_window_ids,
             unverified_placement_window_ids: unverified,
             failed_evacuation_window_ids: failed,
             multi_space_skipped_window_ids: skipped,

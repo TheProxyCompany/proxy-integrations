@@ -7,7 +7,7 @@
 //! They never inject focus events, sleep, or mutate enablement attributes.
 
 use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::bindings::{
     _AXUIElementCreateWithRemoteToken, ax_get_window_id, copy_ax_windows, copy_element_attr,
@@ -69,7 +69,7 @@ const AX_WINDOW_IDS_TIMEOUT_SECONDS: f32 = 0.25;
 const MAX_REMOTE_TOKEN_ELEMENT_ID: u64 = 100_000;
 
 /// Shared budget for starting and timing IPCs during one probe.
-const REMOTE_TOKEN_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
+const REMOTE_TOKEN_PROBE_DEADLINE: Duration = Duration::from_millis(500);
 
 const MAX_CACHED_WINDOW_ELEMENTS: usize = 512;
 
@@ -81,13 +81,30 @@ fn known_window_elements() -> &'static std::sync::Mutex<std::collections::HashMa
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+pub(crate) fn timeout_seconds(deadline: Option<Instant>, cap: f32) -> Option<f32> {
+    let remaining = deadline.map_or(cap, |end| {
+        end.saturating_duration_since(Instant::now()).as_secs_f32()
+    });
+    (remaining > 0.001).then_some(remaining.min(cap))
+}
+
+pub(crate) unsafe fn set_ax_timeout(
+    element: AXUIElementRef,
+    deadline: Option<Instant>,
+    cap: f32,
+) -> bool {
+    timeout_seconds(deadline, cap).is_some_and(|seconds| {
+        AXUIElementSetMessagingTimeout(element, seconds) == super::bindings::kAXErrorSuccess
+    })
+}
+
 unsafe fn probe_remote_token_candidate(
     pid: i32,
     window_id: u32,
     element_id: u64,
     deadline: Instant,
 ) -> Option<AXUIElementRef> {
-    if Instant::now() >= deadline {
+    if timeout_seconds(Some(deadline), REMOTE_TOKEN_CANDIDATE_TIMEOUT_SECONDS).is_none() {
         return None;
     }
     let token = core_foundation::data::CFData::from_buffer(&remote_token_bytes(pid, element_id));
@@ -96,14 +113,11 @@ unsafe fn probe_remote_token_candidate(
         return None;
     }
     let set_remaining_timeout = || {
-        let timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .as_secs_f32();
-        timeout > 0.0
-            && AXUIElementSetMessagingTimeout(
-                element,
-                timeout.min(REMOTE_TOKEN_CANDIDATE_TIMEOUT_SECONDS),
-            ) == super::bindings::kAXErrorSuccess
+        set_ax_timeout(
+            element,
+            Some(deadline),
+            REMOTE_TOKEN_CANDIDATE_TIMEOUT_SECONDS,
+        )
     };
     if set_remaining_timeout()
         && ax_get_window_id(element) == Some(window_id)
@@ -143,7 +157,16 @@ pub(crate) fn remote_token_bytes(pid: i32, element_id: u64) -> [u8; 20] {
 ///
 /// The caller must release any returned element exactly once with `CFRelease`.
 pub unsafe fn copy_ax_window_by_remote_token(pid: i32, window_id: u32) -> Option<AXUIElementRef> {
-    let deadline = Instant::now() + REMOTE_TOKEN_PROBE_DEADLINE;
+    copy_ax_window_by_remote_token_until(pid, window_id, None)
+}
+
+unsafe fn copy_ax_window_by_remote_token_until(
+    pid: i32,
+    window_id: u32,
+    caller_deadline: Option<Instant>,
+) -> Option<AXUIElementRef> {
+    let probe_end = Instant::now() + REMOTE_TOKEN_PROBE_DEADLINE;
+    let deadline = caller_deadline.map_or(probe_end, |end| end.min(probe_end));
     let cached_id = known_window_elements()
         .try_lock()
         .ok()
@@ -152,6 +175,7 @@ pub unsafe fn copy_ax_window_by_remote_token(pid: i32, window_id: u32) -> Option
         if let Some(element) = probe_remote_token_candidate(pid, window_id, element_id, deadline) {
             return Some(element);
         }
+        timeout_seconds(Some(deadline), REMOTE_TOKEN_CANDIDATE_TIMEOUT_SECONDS)?;
         if let Ok(mut cache) = known_window_elements().try_lock() {
             if cache.get(&(pid, window_id)) == Some(&element_id) {
                 cache.remove(&(pid, window_id));
@@ -160,9 +184,7 @@ pub unsafe fn copy_ax_window_by_remote_token(pid: i32, window_id: u32) -> Option
     }
 
     for element_id in 0..MAX_REMOTE_TOKEN_ELEMENT_ID {
-        if Instant::now() >= deadline {
-            return None;
-        }
+        timeout_seconds(Some(deadline), REMOTE_TOKEN_CANDIDATE_TIMEOUT_SECONDS)?;
         if let Some(element) = probe_remote_token_candidate(pid, window_id, element_id, deadline) {
             if let Ok(mut cache) = known_window_elements().try_lock() {
                 if cache.len() >= MAX_CACHED_WINDOW_ELEMENTS {
@@ -181,30 +203,30 @@ pub unsafe fn copy_ax_window_by_remote_token(pid: i32, window_id: u32) -> Option
 unsafe fn copy_ax_window_by_app_attrs(
     app: AXUIElementRef,
     window_id: u32,
+    ready: impl Fn(AXUIElementRef) -> bool,
 ) -> Option<AXUIElementRef> {
-    for attr in ["AXFocusedWindow", "AXMainWindow"] {
-        if let Some(win) = copy_element_attr(app, attr) {
-            if ax_get_window_id(win) == Some(window_id) {
-                return Some(win);
-            }
+    let attr = |element, name| {
+        ready(element)
+            .then(|| copy_element_attr(element, name))
+            .flatten()
+    };
+    let matching = |win| {
+        if ready(win) && ax_get_window_id(win) == Some(window_id) {
+            Some(win)
+        } else {
             CFRelease(win as CFTypeRef);
+            None
         }
-    }
-    if let Some(focused) = copy_element_attr(app, "AXFocusedUIElement") {
-        let matched = copy_element_attr(focused, "AXWindow").and_then(|win| {
-            if ax_get_window_id(win) == Some(window_id) {
-                Some(win)
-            } else {
-                CFRelease(win as CFTypeRef);
-                None
-            }
-        });
-        CFRelease(focused as CFTypeRef);
-        if matched.is_some() {
-            return matched;
-        }
-    }
-    None
+    };
+    ["AXFocusedWindow", "AXMainWindow"]
+        .into_iter()
+        .find_map(|name| attr(app, name).and_then(matching))
+        .or_else(|| {
+            let focused = attr(app, "AXFocusedUIElement")?;
+            let window = attr(focused, "AXWindow");
+            CFRelease(focused as CFTypeRef);
+            window.and_then(matching)
+        })
 }
 
 /// Whether to run the remote-token probe for a window `AXWindows` omitted.
@@ -239,23 +261,39 @@ pub unsafe fn copy_ax_windows_including(
     pid: i32,
     window_id: u32,
 ) -> Vec<AXUIElementRef> {
+    copy_ax_windows_including_until(app, pid, window_id, None)
+}
+
+pub(crate) unsafe fn copy_ax_windows_including_until(
+    app: AXUIElementRef,
+    pid: i32,
+    window_id: u32,
+    deadline: Option<Instant>,
+) -> Vec<AXUIElementRef> {
+    let ready = |element| deadline.is_none() || set_ax_timeout(element, deadline, 2.0);
+    if !ready(app) {
+        return Vec::new();
+    }
     let mut windows = copy_ax_windows(app);
     let listed = windows
         .iter()
-        .any(|&window| ax_get_window_id(window) == Some(window_id));
+        .any(|&window| ready(window) && ax_get_window_id(window) == Some(window_id));
     if listed {
         return windows;
     }
-    if let Some(win) = copy_ax_window_by_app_attrs(app, window_id) {
+    if let Some(win) = copy_ax_window_by_app_attrs(app, window_id, ready) {
         windows.push(win);
         return windows;
     }
-    if crate::spaces::is_window_on_virtual_display(window_id)
-        || should_probe_off_space_window(false, || {
-            crate::windows::window_space_view_by_id(window_id)
-        })
+    if timeout_seconds(deadline, 2.0).is_some()
+        && (crate::spaces::is_window_on_virtual_display(window_id)
+            || should_probe_off_space_window(false, || {
+                crate::windows::window_space_view_by_id(window_id)
+            }))
     {
-        windows.extend(copy_ax_window_by_remote_token(pid, window_id));
+        windows.extend(copy_ax_window_by_remote_token_until(
+            pid, window_id, deadline,
+        ));
     }
     windows
 }

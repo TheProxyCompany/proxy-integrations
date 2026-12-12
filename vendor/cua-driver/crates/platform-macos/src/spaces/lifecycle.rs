@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use super::types::resolve_target_window;
 use super::{CreateSpaceOptions, CreatedSpaceInfo, SpaceError, SpaceManager};
+use crate::ax::window_lookup::{copy_ax_windows_including_until, set_ax_timeout, timeout_seconds};
 
 pub(super) type CopyManagedDisplaySpacesFn = unsafe extern "C" fn(u32) -> *const c_void;
 pub(super) type MoveWindowsToManagedSpaceFn = unsafe extern "C" fn(u32, *const c_void, u64);
@@ -166,6 +167,15 @@ pub(super) fn is_pid_alive(pid: i32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+pub(super) fn is_display_active(display_id: u32) -> Option<bool> {
+    if display_id == 0 {
+        return Some(false);
+    }
+    CGDisplay::active_displays()
+        .ok()
+        .map(|ids| ids.contains(&display_id))
+}
+
 pub(super) fn managed_display_id(identifier: &str) -> Option<u32> {
     use core_foundation::uuid::{CFUUIDCreateFromString, CFUUIDRef, CFUUID};
     #[link(name = "ColorSync", kind = "framework")]
@@ -183,7 +193,7 @@ pub(super) fn managed_display_id(identifier: &str) -> Option<u32> {
     }
     let uuid = unsafe { CFUUID::wrap_under_create_rule(raw) };
     let id = unsafe { CGDisplayGetDisplayIDFromUUID(uuid.as_concrete_TypeRef()) };
-    (id != 0 && CGDisplay::new(id).is_active()).then_some(id)
+    (is_display_active(id) == Some(true)).then_some(id)
 }
 
 pub(super) fn create_virtual_display_space(
@@ -556,86 +566,78 @@ pub(super) fn create_mission_control_desktop_space(
     ))
 }
 
-fn with_ax_window<T>(
+fn with_ax_window_until<T>(
     pid: i32,
     wid: u32,
+    deadline: Option<Instant>,
     f: impl FnOnce(crate::ax::bindings::AXUIElementRef) -> T,
 ) -> Option<T> {
-    use crate::ax::bindings::{
-        ax_get_window_id, copy_ax_windows_including, AXUIElementCreateApplication,
-        AXUIElementSetMessagingTimeout,
-    };
+    use crate::ax::bindings::{ax_get_window_id, AXUIElementCreateApplication};
     unsafe {
+        timeout_seconds(deadline, 2.0)?;
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
             return None;
         }
-        let _ = AXUIElementSetMessagingTimeout(app, 2.0);
-        let mut f = Some(f);
+        let mut callback = Some(f);
         let mut out = None;
-        for w in copy_ax_windows_including(app, pid, wid) {
-            if out.is_none() && ax_get_window_id(w) == Some(wid) {
-                let _ = AXUIElementSetMessagingTimeout(w, 2.0);
-                if let Some(cb) = f.take() {
-                    out = Some(cb(w));
+        if set_ax_timeout(app, deadline, 2.0) {
+            for window in copy_ax_windows_including_until(app, pid, wid, deadline) {
+                if callback.is_some()
+                    && set_ax_timeout(window, deadline, 2.0)
+                    && ax_get_window_id(window) == Some(wid)
+                {
+                    out = callback.take().map(|call| call(window));
                 }
+                CFRelease(window as _);
             }
-            CFRelease(w as _);
         }
         CFRelease(app as _);
         out
     }
 }
 
-pub(super) fn set_ax_window_frame(
+pub(super) fn set_ax_window_frame_until(
     pid: i32,
     wid: u32,
     x: f64,
     y: f64,
     size: Option<(f64, f64)>,
+    deadline: Option<Instant>,
 ) -> bool {
     use crate::ax::bindings::{copy_string_attr, set_point_attr, set_size_attr};
-    with_ax_window(pid, wid, |w| unsafe {
-        let pos_ok = set_point_attr(w, "AXPosition", x, y) == 0;
+    with_ax_window_until(pid, wid, deadline, |window| unsafe {
+        let ready = || set_ax_timeout(window, deadline, 2.0);
+        let position = || ready() && set_point_attr(window, "AXPosition", x, y) == 0;
+        let positioned = position();
+        let Some((width, height)) = size else {
+            return positioned;
+        };
+        if !ready() {
+            return false;
+        }
         // Only a standard document window is resized. Dialogs, panels
         // and utility windows keep the size their app gave them.
-        let standard = copy_string_attr(w, "AXSubrole").as_deref() == Some("AXStandardWindow");
-        if let (Some((width, height)), true) = (size, standard) {
-            let _ = set_size_attr(w, "AXSize", width, height);
-            let _ = set_point_attr(w, "AXPosition", x, y);
+        if copy_string_attr(window, "AXSubrole").as_deref() == Some("AXStandardWindow") {
+            return ready() && set_size_attr(window, "AXSize", width, height) == 0 && position();
         }
-        pos_ok
+        positioned
     })
     .unwrap_or(false)
 }
 
 pub(super) fn get_ax_window_fullscreen(pid: i32, wid: u32) -> Option<bool> {
-    use crate::ax::bindings::AXUIElementCopyAttributeValue;
-    with_ax_window(pid, wid, |win| unsafe {
-        let attr = CFString::new("AXFullScreen");
-        let mut val: core_foundation::base::CFTypeRef = std::ptr::null();
-        if AXUIElementCopyAttributeValue(win, attr.as_concrete_TypeRef(), &mut val) == 0
-            && !val.is_null()
-        {
-            let res = val == CFBoolean::true_value().as_CFTypeRef();
-            CFRelease(val);
-            Some(res)
-        } else {
-            None
-        }
+    with_ax_window_until(pid, wid, None, |win| unsafe {
+        crate::ax::bindings::copy_bool_attr(win, "AXFullScreen")
     })
     .flatten()
 }
 
 pub(super) fn set_ax_window_fullscreen(pid: i32, wid: u32, fullscreen: bool) -> bool {
     use crate::ax::bindings::AXUIElementSetAttributeValue;
-    with_ax_window(pid, wid, |w| unsafe {
+    with_ax_window_until(pid, wid, None, |w| unsafe {
         let attr = CFString::new("AXFullScreen");
-        let flag = if fullscreen {
-            CFBoolean::true_value()
-        } else {
-            CFBoolean::false_value()
-        };
+        let flag = CFBoolean::from(fullscreen);
         AXUIElementSetAttributeValue(w, attr.as_concrete_TypeRef(), flag.as_CFTypeRef()) == 0
     })
     .unwrap_or(false)
@@ -768,7 +770,7 @@ pub(super) fn poll_active_space(target: u64, timeout_ms: u64) -> bool {
     crate::input::skylight::get_active_space() == Some(target)
 }
 
-pub(super) fn poll_space_absent(space_id: u64, timeout_ms: u64) -> bool {
+pub(super) fn poll_space_absent(space_id: u64, display_id: Option<u32>, timeout_ms: u64) -> bool {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while Instant::now() < deadline {
         let snap = SpaceManager::list_spaces(None);
@@ -777,10 +779,115 @@ pub(super) fn poll_space_absent(space_id: u64, timeout_ms: u64) -> bool {
             .iter()
             .flat_map(|d| d.spaces.iter())
             .any(|s| s.space_id == space_id);
-        if snap.available && !snap.displays.is_empty() && !exists {
+        if snap.available
+            && !snap.displays.is_empty()
+            && !exists
+            && display_id.is_none_or(|id| is_display_active(id) == Some(false))
+        {
             return true;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
     false
+}
+
+#[derive(Default)]
+pub(super) struct EvacuatedWindow {
+    pid: i32,
+    pub(super) id: u32,
+    last_frame: Option<[f64; 4]>,
+    unchanged_polls: u32,
+}
+
+impl EvacuatedWindow {
+    pub(super) fn new(pid: i32, id: u32) -> Self {
+        Self {
+            pid,
+            id,
+            ..Self::default()
+        }
+    }
+
+    fn observe(&mut self, frame: Option<[f64; 4]>, display: [f64; 4], deadline: Instant) {
+        let contained = frame.filter(|rect| super::geometry::contains(display, *rect));
+        self.unchanged_polls = if contained.is_some() && self.last_frame == contained {
+            self.unchanged_polls + 1
+        } else {
+            0
+        };
+        self.last_frame = contained;
+        if let (Some(rect), None) = (frame, contained) {
+            let _ = super::clamp_window_frame(self.pid, self.id, rect, display, Some(deadline));
+        }
+    }
+
+    fn frame_in(&self, snapshot: &[crate::windows::WindowInfo]) -> Option<[f64; 4]> {
+        let rect = &snapshot
+            .iter()
+            .find(|item| (item.pid, item.window_id) == (self.pid, self.id))?
+            .bounds;
+        Some([rect.x, rect.y, rect.width, rect.height])
+    }
+}
+
+fn settle_evacuated_windows(windows: &mut [EvacuatedWindow], display: [f64; 4]) {
+    let start = Instant::now();
+    let min_settle = Duration::from_millis(300);
+    let hard_deadline = start + Duration::from_millis(600);
+    let interval = Duration::from_millis(25);
+    let multiple_windows = windows.len() > 1;
+    while Instant::now() < hard_deadline {
+        let snapshot = crate::windows::all_windows_any_layer();
+        for window in windows.iter_mut() {
+            let now = Instant::now();
+            if now >= hard_deadline {
+                break;
+            }
+            let deadline = if multiple_windows {
+                hard_deadline.min(now + interval)
+            } else {
+                hard_deadline
+            };
+            window.observe(window.frame_in(&snapshot), display, deadline);
+        }
+        let now = Instant::now();
+        let settled = now.duration_since(start) >= min_settle
+            && windows.iter().all(|window| window.unchanged_polls >= 4);
+        if settled || now + interval > hard_deadline {
+            break;
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+pub(super) fn verify_evacuated_windows(
+    mut windows: Vec<EvacuatedWindow>,
+    display: Option<[f64; 4]>,
+    after_disconnect: bool,
+    unverified: &mut Vec<u32>,
+) -> Vec<u32> {
+    let final_snapshot = display
+        .filter(|_| after_disconnect && !windows.is_empty())
+        .map(|bounds| {
+            settle_evacuated_windows(&mut windows, bounds);
+            crate::windows::all_windows_any_layer()
+        });
+    let mut verified = Vec::new();
+    for window in windows {
+        let placed = match (&final_snapshot, display) {
+            (Some(snapshot), _) => {
+                window.unchanged_polls >= 4
+                    && window.last_frame.is_some()
+                    && window.frame_in(snapshot) == window.last_frame
+            }
+            (None, Some(bounds)) => super::place_window(window.pid, window.id, bounds).is_ok(),
+            _ => false,
+        };
+        if placed {
+            verified.push(window.id);
+        } else {
+            unverified.push(window.id);
+        }
+    }
+    verified
 }
