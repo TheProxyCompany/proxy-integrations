@@ -11,6 +11,7 @@ use thiserror::Error;
 
 mod queries;
 use queries::{attachment_by_id, participants_by_chat, query_messages};
+mod attachment;
 mod send;
 pub use send::{SendReceipt, SendRequest, SentAttachment};
 
