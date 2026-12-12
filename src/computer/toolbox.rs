@@ -414,6 +414,7 @@ pub async fn invoke_native_tool(name: &str, args: Value) -> ToolCallResult {
         .get("_session_id")
         .or_else(|| args.get("session"))
         .and_then(Value::as_str)
+        .filter(|_| !matches!(name, "end_session" | "destroy_space"))
         .map(str::to_owned);
     #[cfg(target_os = "macos")]
     if let Some(ref sk) = caller_session {

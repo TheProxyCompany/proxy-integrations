@@ -266,7 +266,7 @@ pub(super) fn create_virtual_display_space(
         }
     };
     if let Some(sid) = previous {
-        if !SpaceManager::destroy_locked(sid)?.verified {
+        if !SpaceManager::destroy_locked(sid, super::Teardown::Requested)?.verified {
             return Err(SpaceError::OperationFailed(format!(
                 "Could not verify Space {sid} removal and window evacuation before resizing"
             )));

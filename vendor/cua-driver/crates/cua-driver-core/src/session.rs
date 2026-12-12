@@ -838,13 +838,20 @@ pub fn list_session_snapshots_with_prefix(
 }
 
 pub fn end_sessions_for_owner(owner_transport: &str, reason: SessionEndReason) -> usize {
-    let ids = lifecycle_records()
+    let mut ids = lifecycle_records()
         .lock()
         .unwrap()
         .iter()
         .filter(|(_, record)| record.owner_transport == owner_transport)
         .map(|(id, _)| id.clone())
-        .collect::<Vec<_>>();
+        .collect::<HashSet<_>>();
+    if idle_ended_sessions()
+        .lock()
+        .unwrap()
+        .contains(owner_transport)
+    {
+        ids.insert(owner_transport.to_owned());
+    }
     for id in &ids {
         end_session_with_reason(id, reason);
     }
@@ -1245,23 +1252,25 @@ pub fn release_process_state_for_shutdown() {
 
 /// Fan a session-end out to every registered cleanup hook. Called by the daemon
 /// on control-connection EOF (the reaper) and by the legacy `session_end` method
-/// arm. Idempotent: the FIRST fire for a given `session_id` runs every hook; any
-/// later fire for the same id is a no-op. This dedupes the EOF path against a
-/// stray legacy `session_end` (mixed-version rollout) so cursor-remove +
-/// recording-stop run exactly once. Returns `true` only for that first fire;
-/// later calls return `false`. The first fire still returns `true` when no
-/// hooks are registered.
+/// arm. Returns `true` only on the first end. Making an idle end terminal
+/// runs cleanup again for resources retained across implicit-session idle eviction.
 pub fn fire_session_end(session_id: &str) -> bool {
     fire_session_end_for_owner(session_id, None)
 }
 
 fn fire_session_end_for_owner(session_id: &str, owner_transport: Option<&str>) -> bool {
-    let first_fire = mark_session_ended(session_id, owner_transport, SessionEndReason::Unknown);
-    if first_fire {
+    let transition = mark_session_ended(session_id, owner_transport, SessionEndReason::Unknown);
+    if !matches!(transition, EndTransition::Unchanged) {
         initialize_session_cleanup(session_id);
     }
     let _ = retry_session_cleanup(session_id);
-    first_fire
+    matches!(transition, EndTransition::First)
+}
+
+enum EndTransition {
+    First,
+    IdleToTerminal,
+    Unchanged,
 }
 
 /// Atomically remove a live lifecycle record and install its tombstone.
@@ -1273,7 +1282,7 @@ fn mark_session_ended(
     session_id: &str,
     owner_transport: Option<&str>,
     reason: SessionEndReason,
-) -> bool {
+) -> EndTransition {
     activity().lock().unwrap().remove(session_id);
     let mut ended = ended_sessions().lock().unwrap();
     let record = lifecycle_records().lock().unwrap().remove(session_id);
@@ -1288,10 +1297,11 @@ fn mark_session_ended(
     let mut idle_ended = idle_ended_sessions().lock().unwrap();
     if ended.contains_key(session_id) {
         // A later explicit or transport end makes an idle end terminal.
-        if reason != SessionEndReason::IdleTimeout {
-            idle_ended.remove(session_id);
+        if reason != SessionEndReason::IdleTimeout && idle_ended.remove(session_id) {
+            EndTransition::IdleToTerminal
+        } else {
+            EndTransition::Unchanged
         }
-        false
     } else {
         ended.insert(
             session_id.to_owned(),
@@ -1304,7 +1314,7 @@ fn mark_session_ended(
         } else {
             idle_ended.remove(session_id);
         }
-        true
+        EndTransition::First
     }
 }
 
@@ -1423,22 +1433,26 @@ pub fn session_cleanup_status(session_id: &str) -> SessionCleanupReport {
 /// a local operator control path without requiring an authorization grant:
 /// revocation can only remove authority, never create it.
 pub fn revoke_all_sessions() -> usize {
-    let sessions: Vec<String> = activity().lock().unwrap().keys().cloned().collect();
-    for session in &sessions {
-        end_session(session);
-    }
-    sessions.len()
+    revoke_sessions_with_prefix("")
 }
 
 /// Revoke only sessions owned by one runtime-private namespace.
 pub fn revoke_sessions_with_prefix(prefix: &str) -> usize {
-    let sessions: Vec<String> = activity()
+    let mut sessions: HashSet<String> = activity()
         .lock()
         .unwrap()
         .keys()
         .filter(|session| session.starts_with(prefix))
         .cloned()
         .collect();
+    sessions.extend(
+        idle_ended_sessions()
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|session| session.starts_with(prefix))
+            .cloned(),
+    );
     for session in &sessions {
         end_session(session);
     }
@@ -1472,6 +1486,11 @@ pub fn forget_ended_sessions_with_prefix(prefix: &str) -> usize {
 /// overlay keeps its own render-side tombstone keyed on the same id.
 pub fn is_session_ended(session_id: &str) -> bool {
     ended_sessions().lock().unwrap().contains_key(session_id)
+}
+
+pub fn is_session_terminal(session_id: &str) -> bool {
+    let ended = ended_sessions().lock().unwrap();
+    ended.contains_key(session_id) && !idle_ended_sessions().lock().unwrap().contains(session_id)
 }
 
 /// Whether an ended lifecycle id is the owner transport's own session,
@@ -1655,7 +1674,7 @@ fn end_session_with_reason(session_id: &str, reason: SessionEndReason) {
 }
 
 fn finish_session_end(session_id: &str, reason: SessionEndReason) {
-    let first_fire = mark_session_ended(session_id, None, reason);
+    let transition = mark_session_ended(session_id, None, reason);
     let mut cursor_readers = CURSOR_OUTCOME_READERS
         .get()
         .map(|readers| {
@@ -1679,11 +1698,11 @@ fn finish_session_end(session_id: &str, reason: SessionEndReason) {
         }
     });
     let cursor = cursor.or(fallback);
-    if first_fire {
+    if !matches!(transition, EndTransition::Unchanged) {
         initialize_session_cleanup(session_id);
     }
     let _ = retry_session_cleanup(session_id);
-    if first_fire {
+    if matches!(transition, EndTransition::First) {
         if let Some(observer) = SESSION_OBSERVER.get() {
             observer.on_session_ended(public_session_label(session_id), reason, cursor);
         }

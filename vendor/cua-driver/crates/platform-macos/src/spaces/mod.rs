@@ -36,6 +36,11 @@ use types::{cf_u64_array, parse_display_spaces, post_sls_window_move, resolve_ta
 
 pub struct SpaceManager;
 
+enum Teardown {
+    Requested,
+    OwnerCleanup,
+}
+
 fn display_bounds(identifier: &str) -> Option<[f64; 4]> {
     let rect =
         core_graphics::display::CGDisplay::new(lifecycle::managed_display_id(identifier)?).bounds();
@@ -189,7 +194,8 @@ impl SpaceManager {
         if trimmed.is_empty() {
             return;
         }
-        if lifecycle::strip_runtime_session_prefix(trimmed).starts_with("seat:")
+        let owner = lifecycle::strip_runtime_session_prefix(trimmed);
+        if (owner.starts_with("seat:") || owner.starts_with("cli:"))
             && cua_driver_core::session::recreates_on_next_call(trimmed, trimmed)
         {
             return;
@@ -250,6 +256,13 @@ impl SpaceManager {
                     if entry.owner_pid.is_some_and(|pid| !is_pid_alive(pid)) {
                         return Some(sid);
                     }
+                    if entry
+                        .owner_session
+                        .as_deref()
+                        .is_some_and(cua_driver_core::session::is_session_terminal)
+                    {
+                        return Some(sid);
+                    }
                     let ttl_expired = entry.last_active_at.elapsed() >= idle_ttl
                         && !entry
                             .owner_session
@@ -261,7 +274,9 @@ impl SpaceManager {
         };
         stale_sids
             .into_iter()
-            .filter(|&sid| Self::destroy_locked(sid).is_ok_and(|out| out.space_removed))
+            .filter(|&sid| {
+                Self::destroy_locked(sid, Teardown::OwnerCleanup).is_ok_and(|out| out.space_removed)
+            })
             .collect()
     }
 
@@ -675,7 +690,7 @@ impl SpaceManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::check_display_owner(space_id, session)?;
-        Self::destroy_locked(space_id)
+        Self::destroy_locked(space_id, Teardown::Requested)
     }
 
     fn destroy_space(space_id: u64) -> Result<DestroySpaceOutcome, SpaceError> {
@@ -692,10 +707,13 @@ impl SpaceManager {
                 "Space {space_id} is no longer managed"
             )));
         }
-        Self::destroy_locked(space_id)
+        Self::destroy_locked(space_id, Teardown::OwnerCleanup)
     }
 
-    fn destroy_locked(space_id: u64) -> Result<DestroySpaceOutcome, SpaceError> {
+    fn destroy_locked(
+        space_id: u64,
+        teardown: Teardown,
+    ) -> Result<DestroySpaceOutcome, SpaceError> {
         let cid = crate::input::skylight::main_connection_id().ok_or(SpaceError::Unavailable)?;
         let snap = Self::list_spaces(None);
         if !snap.available || snap.displays.is_empty() {
@@ -720,7 +738,22 @@ impl SpaceManager {
             .find(|s| s.space_id == space_id)
             .cloned();
 
-        let window_inventory_complete = snap.window_inventory_complete && target_info.is_some();
+        let managed_display = registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .virtual_spaces
+            .get(&space_id)
+            .map(|entry| core_graphics::display::CGDisplay::new(entry.cg_display_id));
+        let window_inventory_complete = snap.window_inventory_complete
+            && (target_info.is_some()
+                || managed_display.is_some_and(|display| !display.is_active()));
+        let retain_on_failure =
+            matches!(teardown, Teardown::Requested) && managed_display.is_some();
+        if retain_on_failure && !window_inventory_complete {
+            return Err(SpaceError::OperationFailed(format!(
+                "Space {space_id} retained: window inventory is incomplete"
+            )));
+        }
         let mut evacuated = Vec::new();
         let mut unverified = Vec::new();
         let mut failed = Vec::new();
@@ -758,6 +791,20 @@ impl SpaceManager {
             }
         }
 
+        if retain_on_failure && (!failed.is_empty() || !unverified.is_empty()) {
+            return Ok(DestroySpaceOutcome {
+                space_id,
+                space_removed: false,
+                window_inventory_complete,
+                evacuated_window_ids: evacuated,
+                unverified_placement_window_ids: unverified,
+                failed_evacuation_window_ids: failed,
+                multi_space_skipped_window_ids: skipped,
+                method: "space_retained".into(),
+                verified: false,
+                active_space_id: snap.active_space_id,
+            });
+        }
         let removed_virtual = {
             let mut reg = registry()
                 .lock()
