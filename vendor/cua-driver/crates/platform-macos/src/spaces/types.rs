@@ -376,10 +376,18 @@ pub(super) fn post_sls_window_move(
     wid: u32,
     target_space_id: u64,
     prev_spaces: &[u64],
+    deadline: Option<std::time::Instant>,
 ) -> Result<Vec<u64>, SpaceError> {
     use super::lifecycle::{
         move_windows_fn, sym_fn, AddWindowsToSpacesFn, RemoveWindowsFromSpacesFn,
     };
+    let limit = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    let deadline = deadline.map_or(limit, |end| end.min(limit));
+    if std::time::Instant::now() >= deadline {
+        return Err(SpaceError::OperationFailed(format!(
+            "Window {wid} move deadline expired"
+        )));
+    }
     let w_num = CFNumber::from(wid as i64);
     let w_arr =
         CFArray::<CFTypeRef>::from_copyable(&[w_num.as_concrete_TypeRef() as *const c_void]);
@@ -401,7 +409,7 @@ pub(super) fn post_sls_window_move(
                 s_arr.as_concrete_TypeRef() as *const c_void,
             );
         }
-        let (present, observed) = super::poll_window_in_space(wid, target_space_id, 1500);
+        let (present, observed) = super::poll_window_in_space(wid, target_space_id, deadline);
         if !present {
             return Err(SpaceError::OperationFailed(format!(
                 "Window {wid} did not arrive in Space {target_space_id} (observed {observed:?})"

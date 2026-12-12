@@ -7,6 +7,7 @@
 
 mod geometry;
 mod lifecycle;
+mod placement;
 mod types;
 
 pub use types::{
@@ -29,9 +30,10 @@ use lifecycle::{
     copy_managed_spaces_fn, create_fullscreen_window_space, create_mission_control_desktop_space,
     create_virtual_display_space, is_pid_alive, move_windows_fn, poll_active_space,
     poll_space_absent, poll_window_in_space, registry, send_ctrl_arrow_hid, session_keys_match,
-    set_ax_window_frame_until, set_ax_window_fullscreen, set_current_space_fn, sym_fn,
-    EvacuatedWindow, ShowHideSpacesFn, SpaceDestroyFn,
+    set_ax_window_fullscreen, set_current_space_fn, sym_fn, EvacuatedWindow, ShowHideSpacesFn,
+    SpaceDestroyFn,
 };
+use placement::{clamp_window_frame, nudge_window_into_display, place_window};
 use types::{cf_u64_array, parse_display_spaces, post_sls_window_move, resolve_target_window};
 
 pub struct SpaceManager;
@@ -56,55 +58,6 @@ fn display_bounds(identifier: &str) -> Option<[f64; 4]> {
         rect.size.width,
         rect.size.height,
     ])
-}
-
-fn window_frame(wid: u32) -> Option<[f64; 4]> {
-    crate::windows::window_bounds_by_id(wid).map(|rect| [rect.x, rect.y, rect.width, rect.height])
-}
-
-fn clamp_window_frame(
-    pid: i32,
-    wid: u32,
-    rect: [f64; 4],
-    display: [f64; 4],
-    deadline: Option<Instant>,
-) -> Result<(), SpaceError> {
-    let [_, _, old_width, old_height] = rect;
-    let [left, top, width, height] = geometry::clamped_frame(old_width, old_height, display)
-        .ok_or_else(|| {
-            SpaceError::OperationFailed(format!(
-                "Invalid display or window bounds for window {wid}"
-            ))
-        })?;
-    let size = (old_width != width || old_height != height).then_some((width, height));
-    set_ax_window_frame_until(pid, wid, left, top, size, deadline);
-    Ok(())
-}
-
-fn nudge_window_into_display(pid: i32, wid: u32, display: [f64; 4]) -> Result<bool, SpaceError> {
-    let rect = window_frame(wid).ok_or_else(|| {
-        SpaceError::OperationFailed(format!("No bounds available for window {wid}"))
-    })?;
-    if geometry::contains(display, rect) {
-        return Ok(true);
-    }
-    clamp_window_frame(pid, wid, rect, display, None)?;
-    Ok(false)
-}
-
-fn place_window(pid: i32, wid: u32, display: [f64; 4]) -> Result<(), SpaceError> {
-    if nudge_window_into_display(pid, wid, display)? {
-        return Ok(());
-    }
-    for _ in 0..10 {
-        if window_frame(wid).is_some_and(|rect| geometry::contains(display, rect)) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Err(SpaceError::OperationFailed(format!(
-        "Window {wid} does not fit within the destination display after placement"
-    )))
 }
 
 impl SpaceManager {
@@ -549,13 +502,17 @@ impl SpaceManager {
             None
         };
         if let Some(bounds) = cross_display_bounds {
-            let _ = nudge_window_into_display(win.pid, win.window_id, bounds);
+            let _ = nudge_window_into_display(win.pid, win.window_id, bounds, None);
         }
-        post_sls_window_move(cid, win.window_id, req.target_space_id, &prev_spaces)?;
+        post_sls_window_move(cid, win.window_id, req.target_space_id, &prev_spaces, None)?;
         if let Some(bounds) = cross_display_bounds {
-            place_window(win.pid, win.window_id, bounds)?;
+            place_window(win.pid, win.window_id, bounds, None)?;
         }
-        let (verified, space_ids) = poll_window_in_space(win.window_id, req.target_space_id, 500);
+        let (verified, space_ids) = poll_window_in_space(
+            win.window_id,
+            req.target_space_id,
+            Instant::now() + Duration::from_millis(500),
+        );
         if !verified {
             return Err(SpaceError::OperationFailed(format!(
                 "Failed to move window {} (\"{}\", {}) from {:?} to target space_id {} (observed space_ids={:?}, verified=false).",
@@ -735,6 +692,9 @@ impl SpaceManager {
         teardown: Teardown,
     ) -> Result<DestroySpaceOutcome, SpaceError> {
         let cid = crate::input::skylight::main_connection_id().ok_or(SpaceError::Unavailable)?;
+        let start = Instant::now();
+        let evacuation_deadline = start + Duration::from_millis(500);
+        let teardown_deadline = start + Duration::from_secs(2);
         let snap = Self::list_spaces(None);
         if !snap.available || snap.displays.is_empty() {
             return Err(SpaceError::Unavailable);
@@ -780,6 +740,11 @@ impl SpaceManager {
         let mut failed = Vec::new();
         let mut skipped = Vec::new();
         if let Some(ref info) = target_info {
+            let mut remaining_candidates = info
+                .windows
+                .iter()
+                .filter(|window| window.space_ids.len() <= 1)
+                .count();
             for w in &info.windows {
                 if w.space_ids.len() > 1 {
                     skipped.push(w.window_id);
@@ -789,10 +754,26 @@ impl SpaceManager {
                     failed.push(w.window_id);
                     continue;
                 };
-                if let Some(bounds) = dest_bounds {
-                    let _ = nudge_window_into_display(w.pid, w.window_id, bounds);
+                let now = Instant::now();
+                let window_ax_deadline = now
+                    + evacuation_deadline.saturating_duration_since(now)
+                        / u32::try_from(remaining_candidates).unwrap_or(u32::MAX);
+                remaining_candidates -= 1;
+                if let Some(bounds) = dest_bounds.filter(|_| Instant::now() < window_ax_deadline) {
+                    let _ = nudge_window_into_display(
+                        w.pid,
+                        w.window_id,
+                        bounds,
+                        Some(window_ax_deadline),
+                    );
                 }
-                if let Err(err) = post_sls_window_move(cid, w.window_id, dest_sid, &[space_id]) {
+                if let Err(err) = post_sls_window_move(
+                    cid,
+                    w.window_id,
+                    dest_sid,
+                    &[space_id],
+                    Some(teardown_deadline),
+                ) {
                     tracing::warn!(
                         space_id,
                         window_id = w.window_id,
@@ -802,9 +783,11 @@ impl SpaceManager {
                     failed.push(w.window_id);
                     continue;
                 }
-                if dest_bounds
-                    .is_some_and(|bounds| place_window(w.pid, w.window_id, bounds).is_ok())
-                {
+                if dest_bounds.is_some_and(|bounds| {
+                    Instant::now() < window_ax_deadline
+                        && place_window(w.pid, w.window_id, bounds, Some(window_ax_deadline))
+                            .is_ok()
+                }) {
                     evacuated.push(EvacuatedWindow::new(w.pid, w.window_id));
                 } else {
                     unverified.push(w.window_id);
@@ -845,7 +828,7 @@ impl SpaceManager {
                 info.fullscreen_pid,
                 info.fullscreen_window_id,
             ) {
-                let _ = set_ax_window_fullscreen(fpid, fwid, false);
+                let _ = set_ax_window_fullscreen(fpid, fwid, false, Some(teardown_deadline));
                 ("exit_fullscreen_window", 1500)
             } else {
                 if let Some(destroy_fn) =
@@ -856,7 +839,11 @@ impl SpaceManager {
                 ("SLSSpaceDestroy", 400)
             }
         };
-        let space_removed = poll_space_absent(space_id, managed_display, timeout_ms);
+        let space_removed = poll_space_absent(
+            space_id,
+            managed_display,
+            teardown_deadline.min(Instant::now() + Duration::from_millis(timeout_ms)),
+        );
         let evacuated_window_ids = lifecycle::verify_evacuated_windows(
             evacuated,
             fallback_display.map(|(_, display)| display),
@@ -865,6 +852,7 @@ impl SpaceManager {
                 (Some(_), false) => Removal::VirtualUnconfirmed,
                 (None, _) => Removal::NonVirtual,
             },
+            teardown_deadline,
             &mut unverified,
         );
         let verified = space_removed

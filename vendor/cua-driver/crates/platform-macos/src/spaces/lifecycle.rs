@@ -475,7 +475,7 @@ pub(super) fn create_fullscreen_window_space(
         .into_iter()
         .flat_map(|d| d.spaces.into_iter().map(|s| s.space_id))
         .collect();
-    if !set_ax_window_fullscreen(win.pid, win.window_id, true) {
+    if !set_ax_window_fullscreen(win.pid, win.window_id, true, None) {
         return Err(SpaceError::OperationFailed(format!(
             "Window {} ({}) rejected AXFullScreen=true.",
             win.window_id, win.app_name
@@ -633,9 +633,17 @@ pub(super) fn get_ax_window_fullscreen(pid: i32, wid: u32) -> Option<bool> {
     .flatten()
 }
 
-pub(super) fn set_ax_window_fullscreen(pid: i32, wid: u32, fullscreen: bool) -> bool {
+pub(super) fn set_ax_window_fullscreen(
+    pid: i32,
+    wid: u32,
+    fullscreen: bool,
+    deadline: Option<Instant>,
+) -> bool {
     use crate::ax::bindings::AXUIElementSetAttributeValue;
-    with_ax_window_until(pid, wid, None, |w| unsafe {
+    with_ax_window_until(pid, wid, deadline, |w| unsafe {
+        if !set_ax_timeout(w, deadline, 2.0) {
+            return false;
+        }
         let attr = CFString::new("AXFullScreen");
         let flag = CFBoolean::from(fullscreen);
         AXUIElementSetAttributeValue(w, attr.as_concrete_TypeRef(), flag.as_CFTypeRef()) == 0
@@ -650,7 +658,7 @@ pub(super) fn exit_fullscreen_and_wait(
 ) -> Result<Vec<u64>, SpaceError> {
     crate::input::focus_preventer::SystemFocusStealPreventer::global()
         .arm_disallowed_thief(pid, true, true);
-    let _ = set_ax_window_fullscreen(pid, wid, false);
+    let _ = set_ax_window_fullscreen(pid, wid, false, None);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3500);
     let mut exited_spaces = None;
     while std::time::Instant::now() < deadline {
@@ -742,8 +750,7 @@ pub(super) fn send_ctrl_arrow_hid(key_code: u16) {
     }
 }
 
-pub(super) fn poll_window_in_space(wid: u32, target: u64, timeout_ms: u64) -> (bool, Vec<u64>) {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+pub(super) fn poll_window_in_space(wid: u32, target: u64, deadline: Instant) -> (bool, Vec<u64>) {
     let mut latest = Vec::new();
     while Instant::now() < deadline {
         if let Some(q) = crate::input::skylight::SpaceQuery::new() {
@@ -754,7 +761,9 @@ pub(super) fn poll_window_in_space(wid: u32, target: u64, timeout_ms: u64) -> (b
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(
+            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
     (latest.contains(&target), latest)
 }
@@ -770,8 +779,7 @@ pub(super) fn poll_active_space(target: u64, timeout_ms: u64) -> bool {
     crate::input::skylight::get_active_space() == Some(target)
 }
 
-pub(super) fn poll_space_absent(space_id: u64, display_id: Option<u32>, timeout_ms: u64) -> bool {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+pub(super) fn poll_space_absent(space_id: u64, display_id: Option<u32>, deadline: Instant) -> bool {
     while Instant::now() < deadline {
         let snap = SpaceManager::list_spaces(None);
         let exists = snap
@@ -786,7 +794,9 @@ pub(super) fn poll_space_absent(space_id: u64, display_id: Option<u32>, timeout_
         {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(
+            Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
     false
 }
@@ -830,11 +840,14 @@ impl EvacuatedWindow {
     }
 }
 
-fn settle_evacuated_windows(windows: &mut [EvacuatedWindow], display: [f64; 4]) {
+fn settle_evacuated_windows(windows: &mut [EvacuatedWindow], display: [f64; 4], deadline: Instant) {
     let start = Instant::now();
     let min_settle = Duration::from_millis(300);
-    let hard_deadline = start + Duration::from_millis(600);
-    let interval = Duration::from_millis(25);
+    if deadline.saturating_duration_since(start) < min_settle {
+        return;
+    }
+    let hard_deadline = deadline.min(start + Duration::from_millis(500));
+    let interval = Duration::from_millis(15);
     let multiple_windows = windows.len() > 1;
     while Instant::now() < hard_deadline {
         let snapshot = crate::windows::all_windows_any_layer();
@@ -853,10 +866,10 @@ fn settle_evacuated_windows(windows: &mut [EvacuatedWindow], display: [f64; 4]) 
         let now = Instant::now();
         let settled = now.duration_since(start) >= min_settle
             && windows.iter().all(|window| window.unchanged_polls >= 4);
-        if settled || now + interval > hard_deadline {
+        if settled || now >= hard_deadline {
             break;
         }
-        std::thread::sleep(interval);
+        std::thread::sleep(interval.min(hard_deadline - now));
     }
 }
 
@@ -864,6 +877,7 @@ pub(super) fn verify_evacuated_windows(
     mut windows: Vec<EvacuatedWindow>,
     fallback_display: Option<&str>,
     removal: Removal,
+    deadline: Instant,
     unverified: &mut Vec<u32>,
 ) -> Vec<u32> {
     let Some(bounds) = fallback_display
@@ -875,7 +889,7 @@ pub(super) fn verify_evacuated_windows(
     };
     let settle = matches!(removal, Removal::VirtualConfirmed);
     if settle {
-        settle_evacuated_windows(&mut windows, bounds);
+        settle_evacuated_windows(&mut windows, bounds, deadline);
     }
     let snapshot = crate::windows::all_windows_any_layer();
     let mut verified = Vec::new();
