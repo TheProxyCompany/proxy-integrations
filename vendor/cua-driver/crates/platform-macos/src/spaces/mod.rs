@@ -753,7 +753,7 @@ impl SpaceManager {
             )));
         }
         let mut evacuated = Vec::new();
-        let mut unverified = Vec::new();
+        let mut awaiting_placement = Vec::new();
         let mut failed = Vec::new();
         let mut skipped = Vec::new();
         let evacuation_start = Instant::now();
@@ -780,10 +780,13 @@ impl SpaceManager {
                     dest_sid,
                     dest_bounds,
                     move_deadline,
+                    is_virtual_display: managed_display.is_some(),
                 };
                 match evacuate_window(&target, w, &mut ax_budget, remaining_candidates) {
                     WindowEvacuation::Placed(window) => evacuated.push(window),
-                    WindowEvacuation::UnverifiedPlacement(id) => unverified.push(id),
+                    WindowEvacuation::UnverifiedPlacement(window) => {
+                        awaiting_placement.push(window)
+                    }
                     WindowEvacuation::Failed(id) => failed.push(id),
                 }
                 remaining_candidates = remaining_candidates.saturating_sub(1);
@@ -792,14 +795,17 @@ impl SpaceManager {
 
         if retain_on_failure
             && (!failed.is_empty()
-                || (matches!(teardown, Teardown::Resize) && !unverified.is_empty()))
+                || (matches!(teardown, Teardown::Resize) && !awaiting_placement.is_empty()))
         {
             return Ok(DestroySpaceOutcome {
                 space_id,
                 space_removed: false,
                 window_inventory_complete,
                 evacuated_window_ids: evacuated.into_iter().map(|window| window.id).collect(),
-                unverified_placement_window_ids: unverified,
+                unverified_placement_window_ids: awaiting_placement
+                    .into_iter()
+                    .map(|w| w.id)
+                    .collect(),
                 failed_evacuation_window_ids: failed,
                 multi_space_skipped_window_ids: skipped,
                 method: "space_retained".into(),
@@ -850,6 +856,22 @@ impl SpaceManager {
         );
         let verification_start = Instant::now();
         let verification_deadline = verification_start + Duration::from_millis(1200);
+        let mut unverified = Vec::new();
+        if managed_display.is_some() && space_removed && !awaiting_placement.is_empty() {
+            let query = crate::input::skylight::SpaceQuery::new();
+            for window in awaiting_placement {
+                match query
+                    .as_ref()
+                    .and_then(|query| query.window_space_ids(window.id))
+                {
+                    Some(ids) if ids.contains(&space_id) => failed.push(window.id),
+                    Some(ids) if !ids.is_empty() => evacuated.push(window),
+                    _ => unverified.push(window.id),
+                }
+            }
+        } else {
+            unverified.extend(awaiting_placement.into_iter().map(|window| window.id));
+        }
         let evacuated_window_ids = lifecycle::verify_evacuated_windows(
             evacuated,
             fallback_display.map(|(_, display)| display),

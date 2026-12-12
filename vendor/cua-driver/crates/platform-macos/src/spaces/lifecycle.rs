@@ -566,7 +566,7 @@ pub(super) fn create_mission_control_desktop_space(
     ))
 }
 
-fn with_ax_window_until<T>(
+pub(super) fn with_ax_window_until<T>(
     pid: i32,
     wid: u32,
     deadline: Option<Instant>,
@@ -604,7 +604,7 @@ pub(super) fn set_ax_window_frame_until(
     y: f64,
     size: Option<(f64, f64)>,
     deadline: Option<Instant>,
-) -> bool {
+) -> Option<bool> {
     use crate::ax::bindings::{copy_string_attr, set_point_attr, set_size_attr};
     with_ax_window_until(pid, wid, deadline, |window| unsafe {
         let ready = || set_ax_timeout(window, deadline, 2.0);
@@ -623,7 +623,6 @@ pub(super) fn set_ax_window_frame_until(
         }
         positioned
     })
-    .unwrap_or(false)
 }
 
 pub(super) fn get_ax_window_fullscreen(pid: i32, wid: u32) -> Option<bool> {
@@ -809,10 +808,12 @@ pub(super) struct EvacuatedWindow {
     stable_polls: u32,
     clamp_budget: Duration,
     clamp_rejected: bool,
+    pub(super) ax_verified: bool,
+    ax_probe_failed: bool,
 }
 
 impl EvacuatedWindow {
-    pub(super) fn new(pid: i32, id: u32) -> Self {
+    pub(super) fn with_ax_state(pid: i32, id: u32, ax_verified: bool) -> Self {
         Self {
             pid,
             id,
@@ -821,6 +822,8 @@ impl EvacuatedWindow {
             stable_polls: 0,
             clamp_budget: Duration::from_millis(100),
             clamp_rejected: false,
+            ax_verified,
+            ax_probe_failed: false,
         }
     }
 
@@ -857,18 +860,31 @@ fn settle_evacuated_windows(
     let interval = Duration::from_millis(15);
     let mut observed_after_settle = false;
     while Instant::now() < deadline {
-        let snapshot = crate::windows::all_windows_any_layer_snapshot();
-        if !snapshot.list_available {
-            std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
-            continue;
-        }
+        let snapshot = crate::windows::all_windows_any_layer();
         for window in windows.iter_mut() {
-            window.observe(window.frame_in(&snapshot.windows), display);
+            window.observe(window.frame_in(&snapshot), display);
+            let now = Instant::now();
+            if window.last_frame.is_some()
+                && !window.ax_verified
+                && !window.ax_probe_failed
+                && now < deadline
+            {
+                let end = deadline.min(now + Duration::from_millis(50));
+                window.ax_verified =
+                    with_ax_window_until(window.pid, window.id, Some(end), |_| ()).is_some();
+                window.ax_probe_failed = !window.ax_verified;
+            }
         }
         let now = Instant::now();
         if now >= earliest_settle {
             observed_after_settle = true;
-            if windows.iter().all(|window| window.stable_polls >= 4) {
+            if windows.iter().all(|window| {
+                if window.ax_verified {
+                    window.stable_polls >= 4
+                } else {
+                    window.ax_probe_failed || window.clamp_rejected
+                }
+            }) {
                 break;
             }
         }
@@ -881,7 +897,7 @@ fn settle_evacuated_windows(
             if now >= clamp_deadline {
                 break;
             }
-            let Some(rect) = window.frame_in(&snapshot.windows) else {
+            let Some(rect) = window.frame_in(&snapshot) else {
                 continue;
             };
             if window.last_clamped_frame == Some(rect) {
@@ -889,10 +905,11 @@ fn settle_evacuated_windows(
             }
             let end = clamp_deadline.min(now + window.clamp_budget);
             window.last_clamped_frame = Some(rect);
-            window.clamp_rejected = !matches!(
-                super::clamp_window_frame(window.pid, window.id, rect, display, Some(end)),
-                Ok(true)
-            );
+            let write = super::clamp_window_frame(window.pid, window.id, rect, display, Some(end))
+                .ok()
+                .flatten();
+            window.ax_verified |= write.is_some();
+            window.clamp_rejected = write != Some(true);
             window.clamp_budget = window.clamp_budget.saturating_sub(now.elapsed());
         }
         std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
@@ -926,8 +943,9 @@ pub(super) fn verify_evacuated_windows(
     };
     let mut verified = Vec::new();
     for window in windows {
-        let placed =
-            observed && window.last_frame.is_some() && (!settle || window.stable_polls >= 4);
+        let placed = observed
+            && window.last_frame.is_some()
+            && (!settle || (window.ax_verified && window.stable_polls >= 4));
         if placed {
             verified.push(window.id);
         } else {
