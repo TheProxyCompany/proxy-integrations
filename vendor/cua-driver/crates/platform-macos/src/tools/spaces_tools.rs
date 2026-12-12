@@ -102,6 +102,14 @@ pub(crate) fn session_key_from_args(args: &Value) -> Option<String> {
 fn space_error_result(tool: &str, error: SpaceError) -> ToolResult {
     let code = match &error {
         SpaceError::Unavailable => "spaces_unavailable",
+        SpaceError::Busy => "virtual_display_busy",
+        SpaceError::WindowInNativeFullscreen {
+            window_id,
+            pid,
+            space_id,
+        } => {
+            return ToolResult::error(format!("{tool}: {error}")).with_structured(json!({"code":"window_in_native_fullscreen", "window_id":window_id, "pid":pid, "space_id":space_id}));
+        }
         SpaceError::InvalidTarget(_) => "invalid_arguments",
         SpaceError::OperationFailed(_) => "space_operation_failed",
     };
@@ -180,6 +188,7 @@ impl Tool for CreateSpaceTool {
                 "properties": {
                     "session": { "type": "string", "description": "Optional session label." },
                     "label": { "type": "string", "description": "Human-readable Space label (e.g. \"wt-42\" or \"qa-agent\")." },
+                    "delivery_mode": { "type": "string", "enum": ["background", "foreground"], "description": "Foreground permits leaving native fullscreen when moving the requested window." },
                     "mode": {
                         "type": "string",
                         "enum": ["virtual_display", "fullscreen_window", "mission_control_desktop"],
@@ -223,6 +232,7 @@ impl Tool for CreateSpaceTool {
             app_name: args.opt_str("app"),
             session_key: session_key_from_args(&args),
             bind_session: args.bool_or("bind_session", true),
+            allow_foreground_exit: args.opt_str("delivery_mode").as_deref() == Some("foreground"),
         };
         match tokio::task::spawn_blocking(move || SpaceManager::create_space(opts)).await {
             Ok(Ok(info)) => ToolResult::text(format!(
@@ -251,6 +261,7 @@ impl Tool for MoveWindowToSpaceTool {
                 "properties": {
                     "session": { "type": "string", "description": "Optional session label." },
                     "space_id": { "type": "integer", "description": "Destination macOS Space ID (from list_spaces or create_space)." },
+                    "delivery_mode": { "type": "string", "enum": ["background", "foreground"], "description": "Foreground permits leaving native fullscreen before moving this window." },
                     "window_id": { "type": "integer", "description": "Target CGWindowID (recommended)." },
                     "pid": { "type": "integer", "description": "Target process ID when window_id is omitted." },
                     "app": { "type": "string", "description": "App name or bundle ID filter when window_id is omitted." },
@@ -277,6 +288,7 @@ impl Tool for MoveWindowToSpaceTool {
             target_space_id: space_id,
             session_key: session_key_from_args(&args),
             bind_session: args.bool_or("bind_session", true),
+            allow_foreground_exit: args.opt_str("delivery_mode").as_deref() == Some("foreground"),
         };
         if req.window_id.is_none() && req.pid.is_none() && req.app_name.is_none() {
             return ToolResult::error(
@@ -346,7 +358,7 @@ impl Tool for DestroySpaceTool {
         static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
         DEF.get_or_init(|| ToolDef {
             name: "destroy_space".into(),
-            description: "Tear down an agent Space (`virtual_display` or `fullscreen_window`) when a session or worktree finishes, evacuating any remaining windows back to the primary Desktop Space first.".into(),
+            description: "Tear down an agent Space and attempt to move its layer-0 application windows to a non-virtual desktop. Check space_removed separately from verified: verified placement covers non-self layer-0 application windows, and a Space can disappear even when a window could not be moved or its placement could not be confirmed.".into(),
             input_schema: json!({
                 "type": "object",
                 "required": ["space_id"],
@@ -368,12 +380,28 @@ impl Tool for DestroySpaceTool {
             Ok(v) => v,
             Err(e) => return e,
         };
-        match tokio::task::spawn_blocking(move || SpaceManager::destroy_space(space_id)).await {
-            Ok(Ok(out)) => ToolResult::text(format!(
-                "Destroyed Space {} via {} (evacuated_windows={:?}, verified={}, active_space={:?}).",
-                out.space_id, out.method, out.evacuated_window_ids, out.verified, out.active_space_id
-            ))
-            .with_structured(serde_json::to_value(&out).unwrap_or_default()),
+        let session = session_key_from_args(&args);
+        match tokio::task::spawn_blocking(move || {
+            SpaceManager::destroy_session_space(space_id, session.as_deref())
+        }).await {
+            Ok(Ok(out)) => {
+                let summary = format!(
+                    concat!("Space {} teardown via {}: space_removed={}, verified={}, ",
+                        "window_inventory_complete={}, evacuated_windows={:?}, ",
+                        "unverified_placement_windows={:?}, failed_evacuation_windows={:?}, ",
+                        "multi_space_skipped_windows={:?}, active_space={:?}."),
+                    out.space_id, out.method, out.space_removed, out.verified,
+                    out.window_inventory_complete, out.evacuated_window_ids,
+                    out.unverified_placement_window_ids, out.failed_evacuation_window_ids,
+                    out.multi_space_skipped_window_ids, out.active_space_id,
+                );
+                let result = if out.verified {
+                    ToolResult::text(summary)
+                } else {
+                    ToolResult::error(summary)
+                };
+                result.with_structured(serde_json::to_value(&out).unwrap_or_default())
+            }
             Ok(Err(err)) => space_error_result("destroy_space", err),
             Err(err) => ToolResult::error(format!("destroy_space task failed: {err}")),
         }

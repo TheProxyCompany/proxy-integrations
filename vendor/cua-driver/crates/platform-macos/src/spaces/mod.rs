@@ -5,7 +5,9 @@
 //! Background input (`click`, `scroll`, `drag`, `type_text`) never switches
 //! Spaces; only an explicit `switch_space` call changes the visible Space.
 
+mod geometry;
 mod lifecycle;
+mod placement;
 mod types;
 
 pub use types::{
@@ -22,18 +24,41 @@ use core_foundation::{
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lifecycle::{
     copy_managed_spaces_fn, create_fullscreen_window_space, create_mission_control_desktop_space,
     create_virtual_display_space, is_pid_alive, move_windows_fn, poll_active_space,
     poll_space_absent, poll_window_in_space, registry, send_ctrl_arrow_hid, session_keys_match,
-    set_ax_window_frame, set_ax_window_fullscreen, set_ax_window_position, set_current_space_fn,
-    sym_fn, ShowHideSpacesFn, SpaceDestroyFn,
+    set_ax_window_fullscreen, set_current_space_fn, sym_fn, EvacuatedWindow, ShowHideSpacesFn,
+    SpaceDestroyFn,
 };
+use placement::{clamp_window_frame, nudge_window_into_display, place_window};
 use types::{cf_u64_array, parse_display_spaces, post_sls_window_move, resolve_target_window};
 
 pub struct SpaceManager;
+
+enum Teardown {
+    Requested,
+    OwnerCleanup,
+}
+
+enum Removal {
+    VirtualConfirmed,
+    VirtualUnconfirmed,
+    NonVirtual,
+}
+
+fn display_bounds(identifier: &str) -> Option<[f64; 4]> {
+    let rect =
+        core_graphics::display::CGDisplay::new(lifecycle::managed_display_id(identifier)?).bounds();
+    Some([
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    ])
+}
 
 impl SpaceManager {
     pub fn is_available() -> bool {
@@ -41,15 +66,24 @@ impl SpaceManager {
     }
 
     pub fn bind_session_space(session_key: &str, space_id: u64) {
-        let trimmed = session_key.trim();
-        if !trimmed.is_empty() && space_id != 0 {
+        let Ok(owner) = lifecycle::owner_key(session_key) else {
+            return;
+        };
+        if space_id != 0 {
             let mut reg = registry()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            reg.session_spaces.insert(trimmed.to_owned(), space_id);
             if let Some(entry) = reg.virtual_spaces.get_mut(&space_id) {
+                if !entry
+                    .owner_session
+                    .as_deref()
+                    .is_some_and(|key| session_keys_match(key, &owner))
+                {
+                    return;
+                }
                 entry.last_active_at = std::time::Instant::now();
             }
+            reg.session_spaces.insert(owner.into_owned(), space_id);
         }
     }
 
@@ -133,6 +167,12 @@ impl SpaceManager {
         if trimmed.is_empty() {
             return;
         }
+        let owner = lifecycle::strip_runtime_session_prefix(trimmed);
+        if (owner.starts_with("seat:") || owner.starts_with("cli:"))
+            && cua_driver_core::session::recreates_on_next_call(trimmed, trimmed)
+        {
+            return;
+        }
         let owned_virtual_sids: Vec<u64> = {
             let mut reg = registry()
                 .lock()
@@ -149,13 +189,12 @@ impl SpaceManager {
             let mut sids: Vec<u64> = reg
                 .virtual_spaces
                 .iter()
-                .filter(|(sid, entry)| {
-                    let owned = entry
-                        .owner_session
-                        .as_deref()
-                        .is_some_and(|owner| session_keys_match(owner, trimmed))
-                        || bound_sids.contains(sid);
-                    owned && !reg.session_spaces.values().any(|other| other == *sid)
+                .filter(|(sid, entry)| match entry.owner_session.as_deref() {
+                    Some(owner) => session_keys_match(owner, trimmed),
+                    None => {
+                        bound_sids.contains(sid)
+                            && !reg.session_spaces.values().any(|other| other == *sid)
+                    }
                 })
                 .map(|(&sid, _)| sid)
                 .collect();
@@ -165,17 +204,18 @@ impl SpaceManager {
         };
         for sid in owned_virtual_sids {
             let _ = Self::destroy_space(sid);
-            let mut reg = registry()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            reg.session_spaces.retain(|_, bound_sid| *bound_sid != sid);
-            reg.virtual_spaces.remove(&sid);
         }
     }
 
-    /// Reap any virtual display whose owning OS process exited or whose idle
-    /// age exceeded `idle_ttl` across both `SpaceManager` and `cua_driver_core`.
-    pub fn reap_stale_virtual_displays(idle_ttl: Duration) -> Vec<u64> {
+    pub fn reap_stale_virtual_displays() -> Vec<u64> {
+        let _guard = lifecycle::virtual_display_lifecycle_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::reap_stale_locked()
+    }
+
+    fn reap_stale_locked() -> Vec<u64> {
+        let idle_ttl = Duration::from_secs(30 * 60);
         let stale_sids: Vec<u64> = {
             let reg = registry()
                 .lock()
@@ -186,26 +226,44 @@ impl SpaceManager {
             reg.virtual_spaces
                 .iter()
                 .filter_map(|(&sid, entry)| {
-                    let pid_dead = entry.owner_pid.is_some_and(|pid| !is_pid_alive(pid));
-                    let session_idle = entry
+                    if entry.owner_pid.is_some_and(|pid| !is_pid_alive(pid)) {
+                        return Some(sid);
+                    }
+                    if entry
                         .owner_session
                         .as_deref()
-                        .and_then(cua_driver_core::session::session_idle_duration);
+                        .is_some_and(cua_driver_core::session::is_session_terminal)
+                    {
+                        return Some(sid);
+                    }
                     let ttl_expired = entry.last_active_at.elapsed() >= idle_ttl
-                        && session_idle.is_none_or(|d| d >= idle_ttl);
-                    (pid_dead || ttl_expired).then_some(sid)
+                        && !entry
+                            .owner_session
+                            .as_deref()
+                            .is_some_and(cua_driver_core::session::has_session_activity);
+                    ttl_expired.then_some(sid)
                 })
                 .collect()
         };
-        for &sid in &stale_sids {
-            let _ = Self::destroy_space(sid);
-            let mut reg = registry()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            reg.session_spaces.retain(|_, bound_sid| *bound_sid != sid);
-            reg.virtual_spaces.remove(&sid);
-        }
         stale_sids
+            .into_iter()
+            .filter(|&sid| {
+                Self::destroy_locked(sid, Teardown::OwnerCleanup).is_ok_and(|out| out.space_removed)
+            })
+            .collect()
+    }
+
+    pub fn cleanup_process_spaces(pid: i32) {
+        let owned: Vec<_> = registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .virtual_spaces
+            .iter()
+            .filter_map(|(&sid, entry)| (entry.owner_pid == Some(pid)).then_some(sid))
+            .collect();
+        for sid in owned {
+            let _ = Self::destroy_space(sid);
+        }
     }
 
     pub fn destroy_all_virtual_displays() -> Vec<u64> {
@@ -218,15 +276,10 @@ impl SpaceManager {
             }
             reg.virtual_spaces.keys().copied().collect()
         };
-        for &sid in &all_sids {
-            let _ = Self::destroy_space(sid);
-            let mut reg = registry()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            reg.session_spaces.retain(|_, bound_sid| *bound_sid != sid);
-            reg.virtual_spaces.remove(&sid);
-        }
         all_sids
+            .into_iter()
+            .filter(|&sid| Self::destroy_space(sid).is_ok_and(|out| out.space_removed))
+            .collect()
     }
 
     pub fn list_spaces(session_key: Option<&str>) -> ManagedSpacesSnapshot {
@@ -237,6 +290,7 @@ impl SpaceManager {
         ) else {
             return ManagedSpacesSnapshot {
                 available: false,
+                window_inventory_complete: false,
                 move_supported: false,
                 active_space_id: None,
                 session_bound_space_id,
@@ -245,8 +299,11 @@ impl SpaceManager {
         };
 
         let active_space_id = crate::input::skylight::get_active_space();
-        let all_wins = crate::windows::all_windows_with_space_snapshot().windows;
+        let inventory = crate::windows::all_windows_with_space_snapshot();
+        let all_wins = inventory.windows;
         let own_pid = std::process::id() as i32;
+        let window_inventory_complete =
+            inventory.list_available && inventory.space_membership_complete;
         let vmap: HashMap<u64, (u32, Option<String>)> = registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -259,6 +316,7 @@ impl SpaceManager {
         if arr_ptr.is_null() {
             return ManagedSpacesSnapshot {
                 available: false,
+                window_inventory_complete: false,
                 move_supported: move_windows_fn().is_some(),
                 active_space_id,
                 session_bound_space_id,
@@ -284,6 +342,7 @@ impl SpaceManager {
 
         ManagedSpacesSnapshot {
             available: true,
+            window_inventory_complete,
             move_supported: move_windows_fn().is_some(),
             active_space_id,
             session_bound_space_id,
@@ -295,31 +354,88 @@ impl SpaceManager {
         if !Self::is_available() {
             return Err(SpaceError::Unavailable);
         }
-        let mut out = match opts.mode {
-            CreateSpaceMode::VirtualDisplay => create_virtual_display_space(&opts)?,
-            CreateSpaceMode::FullscreenWindow => create_fullscreen_window_space(&opts)?,
-            CreateSpaceMode::MissionControlDesktop => create_mission_control_desktop_space(&opts)?,
-        };
-        if opts.bind_session {
-            if let Some(ref sk) = opts.session_key {
-                Self::bind_session_space(sk, out.space_id);
-            }
-        }
-        if opts.mode != CreateSpaceMode::FullscreenWindow
+        let target = if opts.mode != CreateSpaceMode::FullscreenWindow
             && (opts.window_id.is_some() || opts.pid.is_some() || opts.app_name.is_some())
         {
+            let win = resolve_target_window(opts.window_id, opts.pid, opts.app_name.as_deref())?;
+            if !opts.allow_foreground_exit {
+                Self::check_fullscreen(&win, &Self::list_spaces(None), false)?;
+            }
+            Some((win.pid, win.window_id))
+        } else {
+            None
+        };
+        let (mut out, allocated_display) = match opts.mode {
+            CreateSpaceMode::VirtualDisplay => create_virtual_display_space(&opts)?,
+            CreateSpaceMode::FullscreenWindow => (create_fullscreen_window_space(&opts)?, false),
+            CreateSpaceMode::MissionControlDesktop => {
+                (create_mission_control_desktop_space(&opts)?, false)
+            }
+        };
+        if let Some((pid, window_id)) = target {
             let mv = Self::move_window_to_space(MoveWindowRequest {
-                window_id: opts.window_id,
-                pid: opts.pid,
-                app_name: opts.app_name,
+                window_id: Some(window_id),
+                pid: Some(pid),
+                app_name: None,
                 target_space_id: out.space_id,
-                session_key: opts.session_key,
-                bind_session: opts.bind_session,
+                session_key: opts.session_key.clone(),
+                bind_session: false,
+                allow_foreground_exit: opts.allow_foreground_exit,
+            })
+            .inspect_err(|_| {
+                if allocated_display {
+                    let _ = Self::destroy_space(out.space_id);
+                }
             })?;
             out.moved_window_id = Some(mv.window_id);
         }
+        if let Some(key) = opts.session_key.filter(|_| opts.bind_session) {
+            Self::bind_session_space(&key, out.space_id);
+        }
         out.active_space_id = crate::input::skylight::get_active_space();
         Ok(out)
+    }
+
+    fn check_fullscreen(
+        win: &crate::windows::WindowInfo,
+        snap: &ManagedSpacesSnapshot,
+        allow_exit: bool,
+    ) -> Result<Option<Vec<u64>>, SpaceError> {
+        let memberships = win.space_ids.as_deref().unwrap_or_default();
+        let fullscreen: Vec<_> = snap
+            .displays
+            .iter()
+            .flat_map(|display| &display.spaces)
+            .filter(|space| matches!(space.raw_type, 4 | 5))
+            .map(|space| space.space_id)
+            .collect();
+        let known = memberships
+            .iter()
+            .copied()
+            .find(|sid| fullscreen.contains(sid));
+        let state = known
+            .map(|_| true)
+            .or_else(|| lifecycle::get_ax_window_fullscreen(win.pid, win.window_id));
+        if state == Some(true) && !allow_exit {
+            return Err(SpaceError::WindowInNativeFullscreen {
+                pid: win.pid,
+                window_id: win.window_id,
+                space_id: known,
+            });
+        }
+        if state.is_none()
+            && !allow_exit
+            && !snap
+                .displays
+                .iter()
+                .flat_map(|display| &display.spaces)
+                .any(|space| memberships.contains(&space.space_id) && space.raw_type == 0)
+        {
+            return Err(SpaceError::OperationFailed(
+                "Cannot confirm the window is outside native fullscreen".into(),
+            ));
+        }
+        Ok((state == Some(true)).then_some(fullscreen))
     }
 
     pub fn move_window_to_space(req: MoveWindowRequest) -> Result<MoveWindowOutcome, SpaceError> {
@@ -342,7 +458,9 @@ impl SpaceManager {
                     req.target_space_id
                 ))
             })?;
-        if target_space.raw_type == 4 && target_space.fullscreen_window_id != Some(win.window_id) {
+        if matches!(target_space.raw_type, 4 | 5)
+            && target_space.fullscreen_window_id != Some(win.window_id)
+        {
             return Err(SpaceError::InvalidTarget(format!(
                 "space_id {} is an exclusive FullScreen Space owned by window {:?}; move to a desktop or virtual_display Space instead.",
                 req.target_space_id, target_space.fullscreen_window_id
@@ -356,29 +474,14 @@ impl SpaceManager {
             .find(|d| orig_active_space.is_some() && d.current_space_id == orig_active_space)
             .map(|d| d.display_id.clone());
         let mut prev_spaces = win.space_ids.clone().unwrap_or_default();
+        for &space_id in prev_spaces.iter().chain([&req.target_space_id]) {
+            Self::check_display_owner(space_id, req.session_key.as_deref())?;
+        }
 
-        // Exit native Fullscreen before relocating to a desktop or virtual_display Space.
-        let fullscreen_space_ids: Vec<u64> = snap
-            .displays
-            .iter()
-            .flat_map(|d| d.spaces.iter())
-            .filter(|s| s.raw_type == 4)
-            .map(|s| s.space_id)
-            .collect();
-        let in_fullscreen_space = prev_spaces
-            .iter()
-            .any(|sid| fullscreen_space_ids.contains(sid));
-        let is_ax_fullscreen = in_fullscreen_space
-            || lifecycle::get_ax_window_fullscreen(win.pid, win.window_id) == Some(true);
-        if is_ax_fullscreen {
-            prev_spaces = lifecycle::exit_fullscreen_and_wait(
-                cid,
-                win.pid,
-                win.window_id,
-                orig_active_space,
-                orig_display_id.as_deref(),
-                &fullscreen_space_ids,
-            )?;
+        let fullscreen = Self::check_fullscreen(&win, &snap, req.allow_foreground_exit)?;
+        if let Some(ref fullscreen_space_ids) = fullscreen {
+            prev_spaces =
+                lifecycle::exit_fullscreen_and_wait(win.pid, win.window_id, fullscreen_space_ids)?;
         }
 
         let vbounds = registry()
@@ -388,39 +491,28 @@ impl SpaceManager {
             .get(&req.target_space_id)
             .map(|e| e.bounds);
 
-        post_sls_window_move(cid, win.window_id, req.target_space_id, &prev_spaces);
-        let (mut verified, mut space_ids) =
-            poll_window_in_space(win.window_id, req.target_space_id, 1500);
-
-        if let Some([bx, by, bw, bh]) = vbounds {
-            let cur_bounds =
-                crate::windows::window_bounds_by_id(win.window_id).unwrap_or(win.bounds);
-            let tx = bx + 80.0_f64.min((bw - 100.0).max(0.0));
-            let ty = by + 60.0_f64.min((bh - 100.0).max(0.0));
-            let size = if cur_bounds.width < 900.0
-                || cur_bounds.height < 600.0
-                || cur_bounds.width > bw
-                || cur_bounds.height > bh
-            {
-                let tw = cur_bounds.width.max(1280.0).min((bw - 100.0).max(800.0));
-                let th = cur_bounds.height.max(800.0).min((bh - 80.0).max(600.0));
-                Some((tw, th))
-            } else {
-                None
-            };
-            let _ = set_ax_window_frame(win.pid, win.window_id, tx, ty, size);
-            if !verified {
-                let (v2, s2) = poll_window_in_space(win.window_id, req.target_space_id, 500);
-                verified = v2;
-                space_ids = s2;
-            }
-        } else if prev_spaces.iter().any(|sid| {
+        let leaving_virtual = prev_spaces.iter().any(|sid| {
             snap.displays
                 .iter()
                 .any(|d| d.is_virtual_agent_display && d.spaces.iter().any(|s| s.space_id == *sid))
-        }) {
-            let _ = set_ax_window_position(win.pid, win.window_id, 120.0, 120.0);
+        });
+        let cross_display_bounds = if vbounds.is_some() || leaving_virtual {
+            vbounds.or_else(|| display_bounds(&target_space.display_id))
+        } else {
+            None
+        };
+        if let Some(bounds) = cross_display_bounds {
+            let _ = nudge_window_into_display(win.pid, win.window_id, bounds, None);
         }
+        post_sls_window_move(cid, win.window_id, req.target_space_id, &prev_spaces, None)?;
+        if let Some(bounds) = cross_display_bounds {
+            place_window(win.pid, win.window_id, bounds, None)?;
+        }
+        let (verified, space_ids) = poll_window_in_space(
+            win.window_id,
+            req.target_space_id,
+            Instant::now() + Duration::from_millis(500),
+        );
         if !verified {
             return Err(SpaceError::OperationFailed(format!(
                 "Failed to move window {} (\"{}\", {}) from {:?} to target space_id {} (observed space_ids={:?}, verified=false).",
@@ -431,6 +523,9 @@ impl SpaceManager {
             if let Some(ref sk) = req.session_key {
                 Self::bind_session_space(sk, req.target_space_id);
             }
+        }
+        if fullscreen.is_some() {
+            lifecycle::restore_active_space(cid, orig_active_space, orig_display_id.as_deref());
         }
         Ok(MoveWindowOutcome {
             window_id: win.window_id,
@@ -545,35 +640,77 @@ impl SpaceManager {
         })
     }
 
-    pub fn destroy_space(space_id: u64) -> Result<DestroySpaceOutcome, SpaceError> {
-        let Some(cid) = crate::input::skylight::main_connection_id() else {
-            let removed_virtual = {
-                let mut reg = registry()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                reg.session_spaces.retain(|_, sid| *sid != space_id);
-                reg.virtual_spaces.remove(&space_id)
-            };
-            if let Some(entry) = removed_virtual {
-                drop(entry);
-                return Ok(DestroySpaceOutcome {
-                    space_id,
-                    evacuated_window_ids: Vec::new(),
-                    method: "virtual_display_release".to_owned(),
-                    verified: true,
-                    active_space_id: None,
-                });
+    fn check_display_owner(space_id: u64, session: Option<&str>) -> Result<(), SpaceError> {
+        let session = session.map(str::trim).filter(|s| !s.is_empty());
+        let reg = registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reg.virtual_spaces.get(&space_id).is_some_and(|entry| {
+            match (entry.owner_session.as_deref(), session) {
+                (Some(owner), Some(caller)) => !session_keys_match(owner, caller),
+                (None, None) => false,
+                _ => true,
             }
-            return Err(SpaceError::Unavailable);
-        };
+        }) {
+            return Err(SpaceError::InvalidTarget(format!(
+                "Space {space_id} belongs to another session"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn destroy_session_space(
+        space_id: u64,
+        session: Option<&str>,
+    ) -> Result<DestroySpaceOutcome, SpaceError> {
+        let _guard = lifecycle::virtual_display_lifecycle_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::check_display_owner(space_id, session)?;
+        Self::destroy_locked(space_id, Teardown::Requested)
+    }
+
+    fn destroy_space(space_id: u64) -> Result<DestroySpaceOutcome, SpaceError> {
+        let _guard = lifecycle::virtual_display_lifecycle_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .virtual_spaces
+            .contains_key(&space_id)
+        {
+            return Err(SpaceError::InvalidTarget(format!(
+                "Space {space_id} is no longer managed"
+            )));
+        }
+        Self::destroy_locked(space_id, Teardown::OwnerCleanup)
+    }
+
+    fn destroy_locked(
+        space_id: u64,
+        teardown: Teardown,
+    ) -> Result<DestroySpaceOutcome, SpaceError> {
+        let cid = crate::input::skylight::main_connection_id().ok_or(SpaceError::Unavailable)?;
+        let start = Instant::now();
+        let evacuation_deadline = start + Duration::from_millis(500);
+        let teardown_deadline = start + Duration::from_secs(2);
         let snap = Self::list_spaces(None);
-        let fallback_space = snap
+        if !snap.available || snap.displays.is_empty() {
+            return Err(SpaceError::Unavailable);
+        }
+        let main_display = core_graphics::display::CGDisplay::main().id;
+        let fallback_display = snap
             .displays
             .iter()
-            .filter(|d| !d.is_virtual_agent_display)
+            .filter(|d| {
+                !d.is_virtual_agent_display
+                    && lifecycle::managed_display_id(&d.display_id) == Some(main_display)
+            })
             .flat_map(|d| d.spaces.iter())
             .find(|s| s.raw_type == 0 && s.space_id != space_id)
-            .map(|s| s.space_id);
+            .map(|s| (s.space_id, s.display_id.as_str()));
+        let fallback_space = fallback_display.map(|(sid, display)| (sid, display_bounds(display)));
         let target_info = snap
             .displays
             .iter()
@@ -581,18 +718,97 @@ impl SpaceManager {
             .find(|s| s.space_id == space_id)
             .cloned();
 
+        let managed_display = registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .virtual_spaces
+            .get(&space_id)
+            .map(|entry| entry.cg_display_id);
+        let window_inventory_complete = snap.window_inventory_complete
+            && (target_info.is_some()
+                || managed_display
+                    .is_some_and(|id| lifecycle::is_display_active(id) == Some(false)));
+        let retain_on_failure =
+            matches!(teardown, Teardown::Requested) && managed_display.is_some();
+        if retain_on_failure && !window_inventory_complete {
+            return Err(SpaceError::OperationFailed(format!(
+                "Space {space_id} retained: window inventory is incomplete"
+            )));
+        }
         let mut evacuated = Vec::new();
-        if let (Some(ref info), Some(dest_sid)) = (&target_info, fallback_space) {
+        let mut unverified = Vec::new();
+        let mut failed = Vec::new();
+        let mut skipped = Vec::new();
+        if let Some(ref info) = target_info {
+            let mut remaining_candidates = info
+                .windows
+                .iter()
+                .filter(|window| window.space_ids.len() <= 1)
+                .count();
             for w in &info.windows {
                 if w.space_ids.len() > 1 {
+                    skipped.push(w.window_id);
                     continue;
                 }
-                post_sls_window_move(cid, w.window_id, dest_sid, &[space_id]);
-                let _ = set_ax_window_position(w.pid, w.window_id, 120.0, 120.0);
-                evacuated.push(w.window_id);
+                let Some((dest_sid, dest_bounds)) = fallback_space else {
+                    failed.push(w.window_id);
+                    continue;
+                };
+                let now = Instant::now();
+                let window_ax_deadline = now
+                    + evacuation_deadline.saturating_duration_since(now)
+                        / u32::try_from(remaining_candidates).unwrap_or(u32::MAX);
+                remaining_candidates -= 1;
+                if let Some(bounds) = dest_bounds.filter(|_| Instant::now() < window_ax_deadline) {
+                    let _ = nudge_window_into_display(
+                        w.pid,
+                        w.window_id,
+                        bounds,
+                        Some(window_ax_deadline),
+                    );
+                }
+                if let Err(err) = post_sls_window_move(
+                    cid,
+                    w.window_id,
+                    dest_sid,
+                    &[space_id],
+                    Some(teardown_deadline),
+                ) {
+                    tracing::warn!(
+                        space_id,
+                        window_id = w.window_id,
+                        error = %err,
+                        "Could not evacuate window before virtual display release"
+                    );
+                    failed.push(w.window_id);
+                    continue;
+                }
+                if dest_bounds.is_some_and(|bounds| {
+                    Instant::now() < window_ax_deadline
+                        && place_window(w.pid, w.window_id, bounds, Some(window_ax_deadline))
+                            .is_ok()
+                }) {
+                    evacuated.push(EvacuatedWindow::new(w.pid, w.window_id));
+                } else {
+                    unverified.push(w.window_id);
+                }
             }
         }
 
+        if retain_on_failure && (!failed.is_empty() || !unverified.is_empty()) {
+            return Ok(DestroySpaceOutcome {
+                space_id,
+                space_removed: false,
+                window_inventory_complete,
+                evacuated_window_ids: evacuated.into_iter().map(|window| window.id).collect(),
+                unverified_placement_window_ids: unverified,
+                failed_evacuation_window_ids: failed,
+                multi_space_skipped_window_ids: skipped,
+                method: "space_retained".into(),
+                verified: false,
+                active_space_id: snap.active_space_id,
+            });
+        }
         let removed_virtual = {
             let mut reg = registry()
                 .lock()
@@ -600,49 +816,58 @@ impl SpaceManager {
             reg.session_spaces.retain(|_, sid| *sid != space_id);
             reg.virtual_spaces.remove(&space_id)
         };
-        if let Some(entry) = removed_virtual {
+        let (method, timeout_ms) = if let Some(entry) = removed_virtual {
             drop(entry);
-            let verified = poll_space_absent(space_id, 900);
-            return Ok(DestroySpaceOutcome {
-                space_id,
-                evacuated_window_ids: evacuated,
-                method: "virtual_display_release".to_owned(),
-                verified,
-                active_space_id: crate::input::skylight::get_active_space(),
-            });
-        }
-
-        let Some(info) = target_info else {
-            return Err(SpaceError::InvalidTarget(format!(
-                "space_id {space_id} does not exist."
-            )));
-        };
-        if info.raw_type == 4 {
-            if let (Some(fpid), Some(fwid)) = (info.fullscreen_pid, info.fullscreen_window_id) {
-                let _ = set_ax_window_fullscreen(fpid, fwid, false);
-                let verified = poll_space_absent(space_id, 1500);
-                return Ok(DestroySpaceOutcome {
-                    space_id,
-                    evacuated_window_ids: evacuated,
-                    method: "exit_fullscreen_window".to_owned(),
-                    verified,
-                    active_space_id: crate::input::skylight::get_active_space(),
-                });
+            ("virtual_display_release", 900)
+        } else {
+            let info = target_info.ok_or_else(|| {
+                SpaceError::InvalidTarget(format!("space_id {space_id} does not exist."))
+            })?;
+            if let (4, Some(fpid), Some(fwid)) = (
+                info.raw_type,
+                info.fullscreen_pid,
+                info.fullscreen_window_id,
+            ) {
+                let _ = set_ax_window_fullscreen(fpid, fwid, false, Some(teardown_deadline));
+                ("exit_fullscreen_window", 1500)
+            } else {
+                if let Some(destroy_fn) =
+                    unsafe { sym_fn::<SpaceDestroyFn>(b"SLSSpaceDestroy\0", None) }
+                {
+                    let _ = unsafe { destroy_fn(cid, space_id) };
+                }
+                ("SLSSpaceDestroy", 400)
             }
-        }
-        if let Some(destroy_fn) = unsafe { sym_fn::<SpaceDestroyFn>(b"SLSSpaceDestroy\0", None) } {
-            let _ = unsafe { destroy_fn(cid, space_id) };
-        }
-        let verified = poll_space_absent(space_id, 400);
-        if !verified {
-            return Err(SpaceError::OperationFailed(format!(
-                "macOS Dock retained system-managed desktop space_id {space_id} under SIP; agent-created virtual_display and fullscreen_window Spaces support full in-process teardown."
-            )));
-        }
+        };
+        let space_removed = poll_space_absent(
+            space_id,
+            managed_display,
+            teardown_deadline.min(Instant::now() + Duration::from_millis(timeout_ms)),
+        );
+        let evacuated_window_ids = lifecycle::verify_evacuated_windows(
+            evacuated,
+            fallback_display.map(|(_, display)| display),
+            match (managed_display, space_removed) {
+                (Some(_), true) => Removal::VirtualConfirmed,
+                (Some(_), false) => Removal::VirtualUnconfirmed,
+                (None, _) => Removal::NonVirtual,
+            },
+            teardown_deadline,
+            &mut unverified,
+        );
+        let verified = space_removed
+            && window_inventory_complete
+            && failed.is_empty()
+            && unverified.is_empty();
         Ok(DestroySpaceOutcome {
             space_id,
-            evacuated_window_ids: evacuated,
-            method: "SLSSpaceDestroy".to_owned(),
+            space_removed,
+            window_inventory_complete,
+            evacuated_window_ids,
+            unverified_placement_window_ids: unverified,
+            failed_evacuation_window_ids: failed,
+            multi_space_skipped_window_ids: skipped,
+            method: method.to_owned(),
             verified,
             active_space_id: crate::input::skylight::get_active_space(),
         })
@@ -696,6 +921,7 @@ impl SpaceManager {
                         target_space_id,
                         session_key: Some(sk.to_owned()),
                         bind_session: false,
+                        allow_foreground_exit: false,
                     })
                     .is_ok()
                     {
