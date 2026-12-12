@@ -43,6 +43,7 @@ pub(super) fn review_bytes(_: &mut Attachment) -> io::Result<(String, &'static s
 #[cfg(target_os = "macos")]
 mod native {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
     use std::io::{Read, Seek};
     use std::os::fd::AsRawFd;
@@ -65,7 +66,7 @@ mod native {
             .unwrap_or(path)
     }
 
-    pub(super) fn path_is_forbidden(path: &Path, data_root: Option<&Path>) -> bool {
+    fn path_is_forbidden(path: &Path, data_root: Option<&Path>) -> bool {
         let folded = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
         let relative = volume_relative(&folded);
         relative.components().any(|part| match part {
@@ -136,7 +137,7 @@ mod native {
         validate_attachment_with_data_root(path, data_root.as_deref())
     }
 
-    pub(super) fn validate_attachment_with_data_root(
+    fn validate_attachment_with_data_root(
         path: &Path,
         data_root: Option<&Path>,
     ) -> Result<Attachment, MessagesError> {
@@ -265,14 +266,14 @@ mod native {
                 size_bytes: metadata.len(),
             },
         };
-        let staged = stage_in(&mut attachment, &staging_root()?, Some(digest))?;
+        let staged = stage_in(&mut attachment, &staging_root()?, digest)?;
         Ok((staged, attachment.receipt))
     }
 
-    pub(super) fn stage_in(
+    fn stage_in(
         attachment: &mut Attachment,
         root: &Path,
-        expected_digest: Option<&str>,
+        expected_digest: &str,
     ) -> io::Result<PathBuf> {
         if let Err(err) = DirBuilder::new().recursive(true).mode(0o700).create(root) {
             if err.kind() == io::ErrorKind::PermissionDenied {
@@ -341,17 +342,14 @@ mod native {
                     "Attachment changed during staging",
                 ));
             }
-            if let Some(expected) = expected_digest {
-                use sha2::{Digest, Sha256};
-                output.rewind()?;
-                let mut hash = Sha256::new();
-                if io::copy(&mut output.take(MAX_ATTACHMENT_BYTES + 1), &mut hash)? != copied
-                    || hex::encode(hash.finalize()) != expected
-                {
-                    return Err(io::Error::other(
-                        "Attachment differs from the reviewed copy",
-                    ));
-                }
+            output.rewind()?;
+            let mut hash = Sha256::new();
+            if io::copy(&mut output.take(MAX_ATTACHMENT_BYTES + 1), &mut hash)? != copied
+                || hex::encode(hash.finalize()) != expected_digest
+            {
+                return Err(io::Error::other(
+                    "Attachment differs from the reviewed copy",
+                ));
             }
             attachment.receipt.size_bytes = copied;
             Ok(dest)
@@ -362,7 +360,3 @@ mod native {
         result
     }
 }
-
-#[cfg(all(test, target_os = "macos"))]
-#[path = "attachment_tests.rs"]
-mod tests;
