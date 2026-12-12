@@ -510,6 +510,19 @@ fn build_window_capture_plan(
     let (width_pts, height_pts) = {
         let rect = filter.content_rect();
         if content_rect_usable(rect) {
+            let clipped = frame.size.width > 0.0
+                && frame.size.height > 0.0
+                && ((rect.size.width / frame.size.width - 1.0).abs() > 0.03
+                    || (rect.size.height / frame.size.height - 1.0).abs() > 0.03);
+            if clipped {
+                anyhow::bail!(
+                    "ScreenCaptureKit content_rect {}x{} clipped relative to window frame {}x{}",
+                    rect.size.width,
+                    rect.size.height,
+                    frame.size.width,
+                    frame.size.height
+                );
+            }
             (rect.size.width, rect.size.height)
         } else {
             (frame.size.width, frame.size.height)
@@ -768,19 +781,30 @@ fn screenshot_window_bytes_sck(window_id: u32) -> anyhow::Result<Vec<u8>> {
 /// native error or empty output.
 pub fn screenshot_window_bytes(window_id: u32) -> anyhow::Result<Vec<u8>> {
     refuse_without_direct_capture_consent()?;
-    let off_space = crate::windows::window_on_current_space_by_id(window_id) == Some(false);
+    let off_space = crate::spaces::is_window_on_virtual_display(window_id)
+        || crate::windows::window_on_current_space_by_id(window_id) == Some(false);
     capture_window_with_space_route(
         window_id,
         off_space,
         |id| {
-            capture_window_with_backends(
+            let bytes = capture_window_with_backends(
                 id,
                 screenshot_window_bytes_sck,
                 screenshot_window_bytes_shell,
-            )
+            )?;
+            validate_window_png(id, bytes)
         },
-        screenshot_window_bytes_skylight,
+        |id| validate_window_png(id, screenshot_window_bytes_skylight(id)?),
     )
+}
+
+fn validate_window_png(window_id: u32, bytes: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    let bounds = crate::windows::window_bounds_by_id(window_id)
+        .ok_or_else(|| anyhow::anyhow!("Cannot verify capture bounds for window {window_id}"))?;
+    let (width, height) = png_dimensions(&bytes)?;
+    crate::tools::px_frame::validate_capture_frame(window_id, &bounds, width, height)
+        .map_err(|err| anyhow::anyhow!("Window capture frame mismatch: {err:?}"))?;
+    Ok(bytes)
 }
 
 /// Route a window capture by Space.

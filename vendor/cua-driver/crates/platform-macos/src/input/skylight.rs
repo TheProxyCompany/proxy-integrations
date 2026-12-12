@@ -21,6 +21,8 @@ use std::ffi::{c_void, CStr};
 use std::os::raw::{c_char, c_int, c_uint};
 use std::sync::OnceLock;
 
+mod membership;
+
 // ── Function-pointer typedefs ──────────────────────────────────────────────
 
 /// `void SLEventPostToPid(pid_t, CGEventRef)`
@@ -777,47 +779,6 @@ impl SpaceQuery {
 
     pub(crate) fn current_space_id(&self) -> Option<u64> {
         self.current_space_id
-    }
-
-    /// Return every Space containing `window_id`.
-    pub(crate) fn window_space_ids(&self, window_id: u32) -> Option<Vec<u64>> {
-        use core_foundation::{
-            array::CFArray,
-            base::{CFGetTypeID, CFTypeRef, TCFType},
-            number::CFNumber,
-        };
-
-        let copy_spaces = self.copy_spaces_for_windows?;
-        let window_number = CFNumber::from(window_id as i64);
-        let window_ref = window_number.as_concrete_TypeRef() as *const c_void;
-        let windows = CFArray::<CFTypeRef>::from_copyable(&[window_ref]);
-        let result_ptr = unsafe {
-            copy_spaces(
-                self.connection_id,
-                0x7,
-                windows.as_concrete_TypeRef() as *const c_void,
-            )
-        };
-        if result_ptr.is_null() {
-            return None;
-        }
-
-        let result: CFArray<CFTypeRef> =
-            unsafe { CFArray::wrap_under_create_rule(result_ptr as _) };
-        let mut space_ids = Vec::with_capacity(result.len() as usize);
-        for item in result.iter() {
-            let item = *item;
-            if unsafe { CFGetTypeID(item) } != CFNumber::type_id() {
-                return None;
-            }
-            let number = unsafe { CFNumber::wrap_under_get_rule(item as _) };
-            let space_id = u64::try_from(number.to_i64()?).ok()?;
-            if space_id != 0 {
-                space_ids.push(space_id);
-            }
-        }
-
-        (!space_ids.is_empty()).then_some(space_ids)
     }
 
     /// Return the active Space on the display WindowServer associates with

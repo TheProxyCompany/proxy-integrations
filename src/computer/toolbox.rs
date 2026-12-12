@@ -56,9 +56,7 @@ fn ensure_idle_evictor_spawned() {
                     );
                     #[cfg(target_os = "macos")]
                     {
-                        platform_macos::spaces::SpaceManager::reap_stale_virtual_displays(
-                            cua_driver_core::session::DEFAULT_SESSION_IDLE_TTL,
-                        );
+                        platform_macos::spaces::SpaceManager::reap_stale_virtual_displays();
                     }
                 })
                 .await;
@@ -97,9 +95,7 @@ pub fn reap_spaces_for_session_keys(keys: &[String]) {
             for key in &owned {
                 platform_macos::spaces::SpaceManager::cleanup_session_space(key);
             }
-            platform_macos::spaces::SpaceManager::reap_stale_virtual_displays(
-                cua_driver_core::session::DEFAULT_SESSION_IDLE_TTL,
-            );
+            platform_macos::spaces::SpaceManager::reap_stale_virtual_displays();
         });
     }
     #[cfg(not(target_os = "macos"))]
@@ -123,7 +119,7 @@ pub fn reap_spaces_for_seat(id: &str, conversation_id: &str, participant_id: Opt
     reap_spaces_for_session_keys(&keys);
 }
 
-pub fn reap_spaces_for_agent_turn(agent_id: &str, pid: Option<u32>) {
+pub fn touch_spaces_for_agent_turn(agent_id: &str, pid: Option<u32>) {
     if NATIVE_REGISTRY.get().is_none() {
         return;
     }
@@ -136,7 +132,18 @@ pub fn reap_spaces_for_agent_turn(agent_id: &str, pid: Option<u32>) {
     if let Some(pid) = pid.filter(|&p| p > 0) {
         keys.push(format!("seat:proxy-harness-{pid}"));
     }
-    reap_spaces_for_session_keys(&keys);
+    touch_spaces_for_session_keys(&keys);
+}
+
+pub fn touch_spaces_for_session_keys(keys: &[String]) {
+    #[cfg(target_os = "macos")]
+    if NATIVE_REGISTRY.get().is_some() {
+        for key in keys {
+            platform_macos::spaces::SpaceManager::touch_session_space(key);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = keys;
 }
 
 pub fn reap_child_stopped_spaces(event: &Value) {
@@ -158,34 +165,14 @@ pub fn reap_child_stopped_spaces(event: &Value) {
         }
     }
     #[cfg(target_os = "macos")]
+    if let Some(pid) = event["pid"]
+        .as_u64()
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|p| *p > 0)
     {
-        if !platform_macos::spaces::SpaceManager::has_active_virtual_displays() {
-            return;
-        }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let keys_first = keys.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    for key in &keys_first {
-                        platform_macos::spaces::SpaceManager::cleanup_session_space(key);
-                    }
-                    platform_macos::spaces::SpaceManager::reap_stale_virtual_displays(
-                        cua_driver_core::session::DEFAULT_SESSION_IDLE_TTL,
-                    );
-                })
-                .await;
-                if platform_macos::spaces::SpaceManager::has_active_virtual_displays() {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        platform_macos::spaces::SpaceManager::reap_stale_virtual_displays(
-                            cua_driver_core::session::DEFAULT_SESSION_IDLE_TTL,
-                        );
-                    })
-                    .await;
-                }
-            });
-            return;
-        }
+        spawn_space_cleanup(move || {
+            platform_macos::spaces::SpaceManager::cleanup_process_spaces(pid)
+        });
     }
     reap_spaces_for_session_keys(&keys);
 }
@@ -382,9 +369,31 @@ fn ensure_direct_helper_identity(args: &mut Value) {
     obj.insert("_transport_session_id".to_string(), json!(cli_id));
 }
 
+fn habit_refusal(name: &str, args: &Value) -> Option<ToolCallResult> {
+    let session = args["_session_id"].as_str().unwrap_or_default();
+    if !session.starts_with("seat:proxy.habit.") {
+        return None;
+    }
+    let code = match name {
+        "check_permissions" if !args["prompt"].as_bool().unwrap_or(false) => return None,
+        "get_guide" => return None,
+        "launch_app" => "background_habit_unisolated_launch_refused",
+        _ => "background_habit_foreground_refused",
+    };
+    let mut refusal =
+        ToolCallResult::error_text("This habit has no isolated desktop. Skip this step.".into());
+    refusal.structured_content = Some(json!({ "code": code }));
+    Some(refusal)
+}
+
 pub async fn handle_helper_tool_call(name: &str, arguments: Option<Value>) -> ToolCallResult {
+    let mut args = arguments.unwrap_or_else(|| json!({}));
+    ensure_direct_helper_identity(&mut args);
+    if let Some(refusal) = habit_refusal(name, &args) {
+        return refusal;
+    }
     if name == "check_permissions" {
-        return handle_permission_check(arguments).await;
+        return handle_permission_check(Some(args)).await;
     }
 
     match load_permission_status(false).await {
@@ -393,8 +402,6 @@ pub async fn handle_helper_tool_call(name: &str, arguments: Option<Value>) -> To
         Err(error) => return ToolCallResult::error(error.to_string()),
     }
 
-    let mut args = arguments.unwrap_or_else(|| json!({}));
-    ensure_direct_helper_identity(&mut args);
     if crate::computer::vault::is_vault_tool(name) {
         return crate::computer::vault::handle_vault_tool_call(name, args).await;
     }

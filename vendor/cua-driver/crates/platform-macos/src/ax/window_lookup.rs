@@ -7,6 +7,7 @@
 //! They never inject focus events, sleep, or mutate enablement attributes.
 
 use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
+use std::time::Instant;
 
 use super::bindings::{
     _AXUIElementCreateWithRemoteToken, ax_get_window_id, copy_ax_windows, copy_element_attr,
@@ -64,16 +65,62 @@ pub fn ax_window_ids_of_pid(pid: i32) -> Option<std::collections::HashSet<u32>> 
 const AX_WINDOW_IDS_TIMEOUT_SECONDS: f32 = 0.25;
 
 /// Highest AX element id probed when looking for an off-Space window.
-/// Window elements are allocated early in an app's lifetime (Calculator's
-/// main window is id 42); alt-tab-macos probes the same order of magnitude.
-const MAX_REMOTE_TOKEN_ELEMENT_ID: u64 = 2_000;
+/// Long-lived browsers allocate window AX element ids well past 2,000.
+const MAX_REMOTE_TOKEN_ELEMENT_ID: u64 = 100_000;
 
-/// Wall-clock ceiling for one remote-token probe, so an unresponsive app
-/// cannot stall a snapshot or an action decision.
-const REMOTE_TOKEN_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(300);
+/// Shared budget for starting and timing IPCs during one probe.
+const REMOTE_TOKEN_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
+
+const MAX_CACHED_WINDOW_ELEMENTS: usize = 512;
+
+fn known_window_elements() -> &'static std::sync::Mutex<std::collections::HashMap<(i32, u32), u64>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(i32, u32), u64>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+unsafe fn probe_remote_token_candidate(
+    pid: i32,
+    window_id: u32,
+    element_id: u64,
+    deadline: Instant,
+) -> Option<AXUIElementRef> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let token = core_foundation::data::CFData::from_buffer(&remote_token_bytes(pid, element_id));
+    let element = _AXUIElementCreateWithRemoteToken(token.as_concrete_TypeRef());
+    if element.is_null() {
+        return None;
+    }
+    let set_remaining_timeout = || {
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f32();
+        timeout > 0.0
+            && AXUIElementSetMessagingTimeout(
+                element,
+                timeout.min(REMOTE_TOKEN_CANDIDATE_TIMEOUT_SECONDS),
+            ) == super::bindings::kAXErrorSuccess
+    };
+    if set_remaining_timeout()
+        && ax_get_window_id(element) == Some(window_id)
+        && set_remaining_timeout()
+        && copy_string_attr(element, "AXRole").as_deref() == Some("AXWindow")
+        && Instant::now() < deadline
+    {
+        // Restore default messaging timeout so full subtree walks do not time out.
+        AXUIElementSetMessagingTimeout(element, 0.0);
+        return Some(element);
+    }
+    CFRelease(element as CFTypeRef);
+    None
+}
 
 /// Per-candidate AX messaging timeout during the probe, in seconds.
-const REMOTE_TOKEN_CANDIDATE_TIMEOUT_SECONDS: f32 = 0.05;
+const REMOTE_TOKEN_CANDIDATE_TIMEOUT_SECONDS: f32 = 0.025;
 
 /// The 20-byte remote token AX uses to identify one element of `pid`.
 pub(crate) fn remote_token_bytes(pid: i32, element_id: u64) -> [u8; 20] {
@@ -96,28 +143,35 @@ pub(crate) fn remote_token_bytes(pid: i32, element_id: u64) -> [u8; 20] {
 ///
 /// The caller must release any returned element exactly once with `CFRelease`.
 pub unsafe fn copy_ax_window_by_remote_token(pid: i32, window_id: u32) -> Option<AXUIElementRef> {
-    let started = std::time::Instant::now();
-    for element_id in 0..MAX_REMOTE_TOKEN_ELEMENT_ID {
-        if started.elapsed() > REMOTE_TOKEN_PROBE_DEADLINE {
-            return None;
-        }
-        let token =
-            core_foundation::data::CFData::from_buffer(&remote_token_bytes(pid, element_id));
-        let element = _AXUIElementCreateWithRemoteToken(token.as_concrete_TypeRef());
-        if element.is_null() {
-            continue;
-        }
-        AXUIElementSetMessagingTimeout(element, REMOTE_TOKEN_CANDIDATE_TIMEOUT_SECONDS);
-        if copy_string_attr(element, "AXRole").as_deref() == Some("AXWindow")
-            && ax_get_window_id(element) == Some(window_id)
-        {
-            // The snapshot walk reads the whole subtree through this element;
-            // restore the system default so slow apps are not cut off at the
-            // probe's per-candidate timeout (issue #4082).
-            AXUIElementSetMessagingTimeout(element, 0.0);
+    let deadline = Instant::now() + REMOTE_TOKEN_PROBE_DEADLINE;
+    let cached_id = known_window_elements()
+        .try_lock()
+        .ok()
+        .and_then(|cache| cache.get(&(pid, window_id)).copied());
+    if let Some(element_id) = cached_id {
+        if let Some(element) = probe_remote_token_candidate(pid, window_id, element_id, deadline) {
             return Some(element);
         }
-        CFRelease(element as CFTypeRef);
+        if let Ok(mut cache) = known_window_elements().try_lock() {
+            if cache.get(&(pid, window_id)) == Some(&element_id) {
+                cache.remove(&(pid, window_id));
+            }
+        }
+    }
+
+    for element_id in 0..MAX_REMOTE_TOKEN_ELEMENT_ID {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if let Some(element) = probe_remote_token_candidate(pid, window_id, element_id, deadline) {
+            if let Ok(mut cache) = known_window_elements().try_lock() {
+                if cache.len() >= MAX_CACHED_WINDOW_ELEMENTS {
+                    cache.clear();
+                }
+                cache.insert((pid, window_id), element_id);
+            }
+            return Some(element);
+        }
     }
     None
 }

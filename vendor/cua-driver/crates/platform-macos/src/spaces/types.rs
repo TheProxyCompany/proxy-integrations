@@ -53,6 +53,8 @@ pub struct DisplaySpacesInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedSpacesSnapshot {
     pub available: bool,
+    #[serde(default)]
+    pub window_inventory_complete: bool,
     pub move_supported: bool,
     pub active_space_id: Option<u64>,
     pub session_bound_space_id: Option<u64>,
@@ -77,6 +79,7 @@ pub struct CreateSpaceOptions {
     pub app_name: Option<String>,
     pub session_key: Option<String>,
     pub bind_session: bool,
+    pub allow_foreground_exit: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -99,6 +102,7 @@ pub struct MoveWindowRequest {
     pub target_space_id: u64,
     pub session_key: Option<String>,
     pub bind_session: bool,
+    pub allow_foreground_exit: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -128,6 +132,11 @@ pub struct SwitchSpaceOutcome {
 pub struct DestroySpaceOutcome {
     pub space_id: u64,
     pub evacuated_window_ids: Vec<u32>,
+    pub unverified_placement_window_ids: Vec<u32>,
+    pub failed_evacuation_window_ids: Vec<u32>,
+    pub multi_space_skipped_window_ids: Vec<u32>,
+    pub window_inventory_complete: bool,
+    pub space_removed: bool,
     pub method: String,
     pub verified: bool,
     pub active_space_id: Option<u64>,
@@ -137,6 +146,14 @@ pub struct DestroySpaceOutcome {
 pub enum SpaceError {
     #[error("SkyLight Space SPI is unavailable on this macOS host")]
     Unavailable,
+    #[error("All virtual displays are in use")]
+    Busy,
+    #[error("Window {window_id} is in native fullscreen; a background move cannot take it out of fullscreen")]
+    WindowInNativeFullscreen {
+        window_id: u32,
+        pid: i32,
+        space_id: Option<u64>,
+    },
     #[error("{0}")]
     InvalidTarget(String),
     #[error("{0}")]
@@ -334,6 +351,7 @@ pub(super) fn resolve_target_window(
             .into_iter()
             .find(|w| w.window_id == wid)
             .or_else(|| crate::windows::window_info_by_id(wid))
+            .filter(|w| pid.is_none_or(|expected| w.pid == expected))
             .ok_or_else(|| SpaceError::InvalidTarget(format!("window_id {wid} not found.")));
     }
     all.into_iter()
@@ -353,7 +371,12 @@ pub(super) fn resolve_target_window(
         })
 }
 
-pub(super) fn post_sls_window_move(cid: u32, wid: u32, target_space_id: u64, prev_spaces: &[u64]) {
+pub(super) fn post_sls_window_move(
+    cid: u32,
+    wid: u32,
+    target_space_id: u64,
+    prev_spaces: &[u64],
+) -> Result<Vec<u64>, SpaceError> {
     use super::lifecycle::{
         move_windows_fn, sym_fn, AddWindowsToSpacesFn, RemoveWindowsFromSpacesFn,
     };
@@ -378,6 +401,12 @@ pub(super) fn post_sls_window_move(cid: u32, wid: u32, target_space_id: u64, pre
                 s_arr.as_concrete_TypeRef() as *const c_void,
             );
         }
+        let (present, observed) = super::poll_window_in_space(wid, target_space_id, 1500);
+        if !present {
+            return Err(SpaceError::OperationFailed(format!(
+                "Window {wid} did not arrive in Space {target_space_id} (observed {observed:?})"
+            )));
+        }
         let stale: Vec<u64> = prev_spaces
             .iter()
             .copied()
@@ -395,5 +424,6 @@ pub(super) fn post_sls_window_move(cid: u32, wid: u32, target_space_id: u64, pre
                 );
             }
         }
+        Ok(observed)
     }
 }

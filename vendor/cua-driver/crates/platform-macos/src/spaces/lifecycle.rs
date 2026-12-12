@@ -74,6 +74,8 @@ pub(super) struct VirtualDisplayEntry {
     pub obj_ptr: usize,
     pub cg_display_id: u32,
     pub bounds: [f64; 4],
+    pub requested_width: u32,
+    pub requested_height: u32,
     pub label: Option<String>,
     pub owner_session: Option<String>,
     pub owner_pid: Option<i32>,
@@ -119,17 +121,37 @@ pub(super) fn strip_runtime_session_prefix(session_key: &str) -> &str {
     }
 }
 
+pub(super) fn owner_key(session: &str) -> Result<std::borrow::Cow<'_, str>, SpaceError> {
+    let session = session.trim();
+    if session.is_empty() {
+        return Err(SpaceError::InvalidTarget("Empty session owner".into()));
+    }
+    if session.starts_with("__cua_runtime_") {
+        if strip_runtime_session_prefix(session) == session {
+            return Err(SpaceError::InvalidTarget(
+                "Invalid internal session key".into(),
+            ));
+        }
+        return Ok(session.into());
+    }
+    cua_driver_core::session_authorization::configured_registry()
+        .map(|registry| registry.runtime_session_key(session).into())
+        .map_err(SpaceError::OperationFailed)
+}
+
 pub(super) fn session_keys_match(lhs: &str, rhs: &str) -> bool {
-    let a = strip_runtime_session_prefix(lhs);
-    let b = strip_runtime_session_prefix(rhs);
-    !a.is_empty() && a == b
+    matches!((owner_key(lhs), owner_key(rhs)), (Ok(left), Ok(right)) if left == right)
 }
 
 pub(super) fn extract_owner_pid(session_key: Option<&str>) -> Option<i32> {
     let raw = strip_runtime_session_prefix(session_key?);
-    let (_, after) = raw.split_once("proxy-harness-")?;
-    let digits: String = after.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-    let pid = digits.parse::<i32>().ok()?;
+    let pid = raw
+        .strip_prefix("seat:")?
+        .rsplit(':')
+        .next()?
+        .strip_prefix("proxy-harness-")?
+        .parse::<i32>()
+        .ok()?;
     (pid > 0 && pid != std::process::id() as i32).then_some(pid)
 }
 
@@ -144,9 +166,29 @@ pub(super) fn is_pid_alive(pid: i32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+pub(super) fn managed_display_id(identifier: &str) -> Option<u32> {
+    use core_foundation::uuid::{CFUUIDCreateFromString, CFUUIDRef, CFUUID};
+    #[link(name = "ColorSync", kind = "framework")]
+    extern "C" {
+        fn CGDisplayGetDisplayIDFromUUID(uuid: CFUUIDRef) -> u32;
+    }
+    if identifier == "Main" {
+        return Some(CGDisplay::main().id);
+    }
+    uuid::Uuid::parse_str(identifier).ok()?;
+    let string = CFString::new(identifier);
+    let raw = unsafe { CFUUIDCreateFromString(std::ptr::null(), string.as_concrete_TypeRef()) };
+    if raw.is_null() {
+        return None;
+    }
+    let uuid = unsafe { CFUUID::wrap_under_create_rule(raw) };
+    let id = unsafe { CGDisplayGetDisplayIDFromUUID(uuid.as_concrete_TypeRef()) };
+    (id != 0 && CGDisplay::new(id).is_active()).then_some(id)
+}
+
 pub(super) fn create_virtual_display_space(
     opts: &CreateSpaceOptions,
-) -> Result<CreatedSpaceInfo, SpaceError> {
+) -> Result<(CreatedSpaceInfo, bool), SpaceError> {
     static NEXT_SERIAL: AtomicU32 = AtomicU32::new(5000);
     let _lifecycle_guard = virtual_display_lifecycle_lock()
         .lock()
@@ -157,39 +199,52 @@ pub(super) fn create_virtual_display_space(
         .session_key
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(owner_key)
+        .transpose()?;
 
-    // Hard cap of 1 active virtual display across the process. Reuse in place
-    // only when the single live virtual display belongs to the same active
-    // session and matches the requested geometry; otherwise tear down every
-    // existing virtual display (evacuating windows to the primary desktop)
-    // before allocating a new CGVirtualDisplay.
+    const MAX_VIRTUAL_DISPLAYS: usize = 4;
+    SpaceManager::reap_stale_locked();
     let initial_snap = SpaceManager::list_spaces(None);
-    let existing_sids: Vec<u64> = {
+    if !initial_snap.available || initial_snap.displays.is_empty() {
+        return Err(SpaceError::Unavailable);
+    }
+    let previous = {
         let mut reg = registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if reg.virtual_spaces.len() == 1 {
-            if let Some((&sid, entry)) = reg.virtual_spaces.iter_mut().next() {
-                let same_owner = match (requested_session, entry.owner_session.as_deref()) {
-                    (Some(req_sk), Some(owner_sk)) => session_keys_match(req_sk, owner_sk),
-                    _ => false,
-                };
-                let owner_alive = entry.owner_pid.is_none_or(is_pid_alive);
-                let dims_match = (entry.bounds[2].round() as u32 == width)
-                    && (entry.bounds[3].round() as u32 == height);
-                let live_display = initial_snap
-                    .displays
-                    .iter()
-                    .find(|d| d.spaces.iter().any(|s| s.space_id == sid))
-                    .map(|d| d.display_id.clone());
-                if same_owner && owner_alive && dims_match {
-                    if let Some(display_id) = live_display {
-                        if opts.label.is_some() {
-                            entry.label = opts.label.clone();
-                        }
-                        entry.last_active_at = Instant::now();
-                        return Ok(CreatedSpaceInfo {
+        if let Some((&sid, entry)) = reg.virtual_spaces.iter_mut().find(|(_, entry)| {
+            requested_session
+                .as_deref()
+                .zip(entry.owner_session.as_deref())
+                .is_some_and(|(requested, owner)| session_keys_match(requested, owner))
+        }) {
+            let dims_match = entry.requested_width == width && entry.requested_height == height;
+            let live_display = initial_snap
+                .displays
+                .iter()
+                .find(|display| {
+                    managed_display_id(&display.display_id) == Some(entry.cg_display_id)
+                        && display.spaces.iter().any(|space| space.space_id == sid)
+                })
+                .map(|d| d.display_id.clone());
+            if dims_match {
+                if let Some(display_id) = live_display {
+                    if opts.label.is_some() {
+                        entry.label = opts.label.clone();
+                    }
+                    let live_rect = CGDisplay::new(entry.cg_display_id).bounds();
+                    if live_rect.size.width > 0.0 && live_rect.size.height > 0.0 {
+                        entry.bounds = [
+                            live_rect.origin.x,
+                            live_rect.origin.y,
+                            live_rect.size.width,
+                            live_rect.size.height,
+                        ];
+                    }
+                    entry.last_active_at = Instant::now();
+                    return Ok((
+                        CreatedSpaceInfo {
                             space_id: sid,
                             display_id,
                             mode: "virtual_display".to_owned(),
@@ -198,32 +253,25 @@ pub(super) fn create_virtual_display_space(
                             label: entry.label.clone(),
                             moved_window_id: None,
                             active_space_id: initial_snap.active_space_id,
-                        });
-                    }
+                        },
+                        false,
+                    ));
                 }
             }
+            Some(sid)
+        } else if reg.virtual_spaces.len() >= MAX_VIRTUAL_DISPLAYS {
+            return Err(SpaceError::Busy);
+        } else {
+            None
         }
-        reg.virtual_spaces.keys().copied().collect()
     };
-
-    let before = if existing_sids.is_empty() {
-        initial_snap
-    } else {
-        for sid in existing_sids {
-            let _ = SpaceManager::destroy_space(sid);
-            let mut reg = registry()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            reg.session_spaces.retain(|_, bound_sid| *bound_sid != sid);
-            reg.virtual_spaces.remove(&sid);
+    if let Some(sid) = previous {
+        if !SpaceManager::destroy_locked(sid)?.verified {
+            return Err(SpaceError::OperationFailed(format!(
+                "Could not verify Space {sid} removal and window evacuation before resizing"
+            )));
         }
-        SpaceManager::list_spaces(None)
-    };
-    let known: std::collections::HashSet<String> = before
-        .displays
-        .iter()
-        .map(|d| d.display_id.clone())
-        .collect();
+    }
     let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
     let title = opts
         .label
@@ -317,7 +365,7 @@ pub(super) fn create_virtual_display_space(
         if let Some(d) = snap
             .displays
             .iter()
-            .find(|d| !known.contains(&d.display_id))
+            .find(|d| managed_display_id(&d.display_id) == Some(cg_display_id))
         {
             if let Some(sid) = d
                 .current_space_id
@@ -362,32 +410,43 @@ pub(super) fn create_virtual_display_space(
                     rect.size.height,
                 ];
                 let owner_pid = extract_owner_pid(opts.session_key.as_deref());
-                registry()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .virtual_spaces
-                    .insert(
-                        sid,
-                        VirtualDisplayEntry {
-                            obj_ptr,
-                            cg_display_id,
-                            bounds,
-                            label: opts.label.clone(),
-                            owner_session: opts.session_key.clone(),
-                            owner_pid,
-                            last_active_at: Instant::now(),
-                        },
-                    );
-                return Ok(CreatedSpaceInfo {
-                    space_id: sid,
-                    display_id: d.display_id.clone(),
-                    mode: "virtual_display".to_owned(),
-                    virtual_display_id: Some(cg_display_id),
-                    bounds: Some(bounds),
+                let entry = VirtualDisplayEntry {
+                    obj_ptr,
+                    cg_display_id,
+                    bounds,
+                    requested_width: width,
+                    requested_height: height,
                     label: opts.label.clone(),
-                    moved_window_id: None,
-                    active_space_id: snap.active_space_id,
-                });
+                    owner_session: requested_session.as_deref().map(str::to_owned),
+                    owner_pid,
+                    last_active_at: Instant::now(),
+                };
+                let mut reg = registry()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let matches = snap
+                    .displays
+                    .iter()
+                    .filter(|display| display.spaces.iter().any(|space| space.space_id == sid));
+                if reg.virtual_spaces.contains_key(&sid) || matches.count() != 1 {
+                    return Err(SpaceError::OperationFailed(
+                        "The new display has no unique managed Space".into(),
+                    ));
+                }
+                reg.virtual_spaces.insert(sid, entry);
+                return Ok((
+                    CreatedSpaceInfo {
+                        space_id: sid,
+                        display_id: d.display_id.clone(),
+                        mode: "virtual_display".to_owned(),
+                        virtual_display_id: Some(cg_display_id),
+                        bounds: Some(bounds),
+                        label: opts.label.clone(),
+                        moved_window_id: None,
+                        active_space_id: snap.active_space_id,
+                    },
+                    true,
+                ));
             }
         }
     }
@@ -550,26 +609,6 @@ pub(super) fn set_ax_window_frame(
     .unwrap_or(false)
 }
 
-pub(super) fn set_ax_window_position(pid: i32, wid: u32, x: f64, y: f64) -> bool {
-    set_ax_window_frame(pid, wid, x, y, None)
-}
-
-pub(super) fn set_ax_window_size(pid: i32, wid: u32, w: f64, h: f64) -> bool {
-    use crate::ax::bindings::{kAXValueCGSizeType, AXUIElementSetAttributeValue, AXValueCreate};
-    with_ax_window(pid, wid, |win| unsafe {
-        let mut sz = core_graphics::geometry::CGSize::new(w, h);
-        let val = AXValueCreate(kAXValueCGSizeType, &mut sz as *mut _ as *const c_void);
-        if val.is_null() {
-            return false;
-        }
-        let attr = CFString::new("AXSize");
-        let ok = AXUIElementSetAttributeValue(win, attr.as_concrete_TypeRef(), val as _) == 0;
-        CFRelease(val as _);
-        ok
-    })
-    .unwrap_or(false)
-}
-
 pub(super) fn get_ax_window_fullscreen(pid: i32, wid: u32) -> Option<bool> {
     use crate::ax::bindings::AXUIElementCopyAttributeValue;
     with_ax_window(pid, wid, |win| unsafe {
@@ -603,11 +642,8 @@ pub(super) fn set_ax_window_fullscreen(pid: i32, wid: u32, fullscreen: bool) -> 
 }
 
 pub(super) fn exit_fullscreen_and_wait(
-    cid: u32,
     pid: i32,
     wid: u32,
-    orig_active_space: Option<u64>,
-    orig_display_id: Option<&str>,
     fullscreen_space_ids: &[u64],
 ) -> Result<Vec<u64>, SpaceError> {
     crate::input::focus_preventer::SystemFocusStealPreventer::global()
@@ -627,8 +663,18 @@ pub(super) fn exit_fullscreen_and_wait(
         }
         std::thread::sleep(std::time::Duration::from_millis(60));
     }
-    // Restore the user's original Space once after the fullscreen transition
-    // completes (or times out), rather than hammering SLS every 60ms.
+    exited_spaces.ok_or_else(|| {
+        SpaceError::OperationFailed(format!(
+            "Timed out waiting for window {wid} (pid {pid}) to exit native fullscreen"
+        ))
+    })
+}
+
+pub(super) fn restore_active_space(
+    cid: u32,
+    orig_active_space: Option<u64>,
+    orig_display_id: Option<&str>,
+) {
     if let (Some(orig_sid), Some(disp_id)) = (orig_active_space, orig_display_id) {
         if crate::input::skylight::get_active_space() != Some(orig_sid) {
             if let Some(set_fn) = set_current_space_fn() {
@@ -637,11 +683,6 @@ pub(super) fn exit_fullscreen_and_wait(
             }
         }
     }
-    exited_spaces.ok_or_else(|| {
-        SpaceError::OperationFailed(format!(
-            "Timed out waiting for window {wid} (pid {pid}) to exit native Fullscreen before moving Spaces."
-        ))
-    })
 }
 
 fn press_dock_add_desktop_button() -> bool {
@@ -730,12 +771,13 @@ pub(super) fn poll_active_space(target: u64, timeout_ms: u64) -> bool {
 pub(super) fn poll_space_absent(space_id: u64, timeout_ms: u64) -> bool {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while Instant::now() < deadline {
-        let exists = SpaceManager::list_spaces(None)
+        let snap = SpaceManager::list_spaces(None);
+        let exists = snap
             .displays
             .iter()
             .flat_map(|d| d.spaces.iter())
             .any(|s| s.space_id == space_id);
-        if !exists {
+        if snap.available && !snap.displays.is_empty() && !exists {
             return true;
         }
         std::thread::sleep(Duration::from_millis(25));
