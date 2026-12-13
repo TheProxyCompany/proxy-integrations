@@ -10,7 +10,7 @@ repository = "https://github.com/TheProxyCompany/proxy-integrations"
 dirs = "5"
 cua-driver-core = { path = "vendor/cua-driver/crates/cua-driver-core" }
 async-trait = "0.1"
-proxy-node-server = { git = "https://github.com/TheProxyCompany/proxy-node-server", rev = "c369ad3ff7b5add30d823ac33ab7224291d1f5cb", features = ["pull-http"] }
+proxy-node-server = { git = "https://github.com/TheProxyCompany/proxy-node-server", rev = "540f8de9f97df319dcb93c1ca9254ae67bb56622", features = ["pull-http"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "process", "net", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
 serde_json = "1"
