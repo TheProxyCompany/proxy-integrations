@@ -11,8 +11,9 @@ use thiserror::Error;
 
 mod queries;
 use queries::{attachment_by_id, participants_by_chat, query_messages};
+mod attachment;
 mod send;
-pub use send::{SendReceipt, SendRequest, SentAttachment};
+pub use send::{ReviewedMessage, SendReceipt, SendRequest, SentAttachment};
 
 const APPLE_EPOCH_UNIX_SECONDS: i64 = 978_307_200;
 const DEFAULT_LIMIT: usize = 50;
