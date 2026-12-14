@@ -8,7 +8,12 @@ use serde_json::{json, Value};
 
 use proxy_node_server::mcp_protocol::{ToolCallRequest, ToolCallResult, ToolContent};
 
-pub async fn handle_tool_call(call: &ToolCallRequest) -> ToolCallResult {
+pub(super) async fn handle_tool_call(
+    call: &ToolCallRequest,
+    host: std::sync::Arc<dyn super::MessageApprovalHost>,
+    agent: Option<String>,
+    seat: Option<String>,
+) -> ToolCallResult {
     let args = call.arguments.clone().unwrap_or_else(|| json!({}));
     match call.name.as_str() {
         "messages_check_access" => blocking_store(|store| store.check_access()).await,
@@ -74,7 +79,10 @@ pub async fn handle_tool_call(call: &ToolCallRequest) -> ToolCallResult {
                 if let Some(ref mut text) = request.text {
                     *text = text.replace(" \u{2014} ", " - ").replace('\u{2014}', "-");
                 }
-                blocking_store(move |store| store.send(request)).await
+                host.propose(request, agent, seat)
+                    .await
+                    .map(ToolCallResult::structured)
+                    .unwrap_or_else(ToolCallResult::error)
             }
             Err(error) => ToolCallResult::error(format!("invalid messages_send request: {error}")),
         },
