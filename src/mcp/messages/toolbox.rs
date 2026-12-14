@@ -85,7 +85,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
         tool(
             "messages_send",
             "Send Message",
-            "Send text, one local image or video, or both through Messages.app on this Mac. recipient is a phone number, an email address, or a chat from messages_list_chats by its row_id, identifier or guid; group chats are found in the Messages database first, so any spelling of the chat id works. Nonempty text or a valid attachment_path is required. Messages.app is asked over osascript with a 20 second limit, then the Messages database is read until the outgoing row appears in that chat: success is true and delivery_status is confirmed only when it does. status is sent, not_sent, partial_failure (one requested part confirmed while the other failed or remained unknown), unconfirmed or unknown; text_status and attachment_status are sent, not_requested, not_sent or unknown. retry_safe is always false: an unknown or unconfirmed outcome may still have been delivered, so read the chat before sending again. Sending needs the Automation grant for Messages (Send Messages in Proxy Settings).",
+            "Propose a message to a phone number, email address or existing chat. Include text, one local photo or video, or both. Proxy snapshots the attachment and shows the exact recipient and content for approval. A pending Move is not a send receipt; do not resubmit it.",
             json!({
                 "type":"object",
                 "properties":{
