@@ -148,14 +148,30 @@ async fn fetch_registry_page(
         url.query_pairs_mut().append_pair("cursor", cursor);
     }
 
-    let mut retries = 0;
+    let mut attempt = 0;
     loop {
-        let mut retry_after = None;
-        let result = match client.get(url.clone()).send().await {
-            Ok(response) if response.status().is_success() => response.json().await.map(Some),
+        let retry_after = match client.get(url.clone()).send().await {
+            Ok(response) if response.status().is_success() => match response.bytes().await {
+                Ok(body) => {
+                    return serde_json::from_slice(&body).map_err(|error| {
+                        IntegrationError::Other(format!(
+                            "Failed to parse MCP Registry response: {error}"
+                        ))
+                    });
+                }
+                Err(error) if attempt < MAX_RETRIES_PER_PAGE => {
+                    tracing::debug!(%error, attempt, "Retrying MCP Registry page body read");
+                    None
+                }
+                Err(error) => {
+                    return Err(IntegrationError::Other(format!(
+                        "MCP Registry page body failed: {error}"
+                    )));
+                }
+            },
             Ok(response) => {
                 let status = response.status();
-                if retries == MAX_RETRIES_PER_PAGE || !is_retryable_status(status) {
+                if attempt == MAX_RETRIES_PER_PAGE || !is_retryable_status(status) {
                     let body = response.text().await.unwrap_or_default();
                     let summary = summarize_error_body(&body);
                     let mut message = format!("MCP Registry returned {status}");
@@ -165,35 +181,35 @@ async fn fetch_registry_page(
                     }
                     return Err(IntegrationError::Other(message));
                 }
-                retry_after = response
+                let delay = response
                     .headers()
                     .get(RETRY_AFTER)
                     .and_then(parse_retry_after);
-                tracing::debug!(%status, retries, "Retrying MCP Registry page");
-                Ok(None)
+                tracing::debug!(%status, attempt, "Retrying MCP Registry page");
+                delay
             }
-            Err(error) => Err(error),
-        };
-        match result {
-            Ok(Some(page)) => return Ok(page),
-            Ok(None) => {}
             Err(error)
-                if retries < MAX_RETRIES_PER_PAGE && is_retryable_transport_error(&error) =>
+                if attempt < MAX_RETRIES_PER_PAGE && is_retryable_transport_error(&error) =>
             {
-                tracing::debug!(%error, retries, "Retrying MCP Registry page");
+                tracing::debug!(%error, attempt, "Retrying MCP Registry page");
+                None
             }
             Err(error) => {
                 return Err(IntegrationError::Other(format!(
                     "MCP Registry page failed: {error}"
-                )))
+                )));
             }
-        }
+        };
+
         let delay = retry_after
             .filter(|delay| !delay.is_zero())
-            .unwrap_or_else(|| Duration::from_secs(1 << retries))
+            .unwrap_or_else(|| {
+                1u64.checked_shl(attempt)
+                    .map_or(MAX_RETRY_DELAY, Duration::from_secs)
+            })
             .min(MAX_RETRY_DELAY);
         tokio::time::sleep(delay).await;
-        retries += 1;
+        attempt += 1;
     }
 }
 
