@@ -123,11 +123,9 @@ pub async fn fetch_registry(client: &Client) -> Result<Vec<RegistryEntry>, Integ
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
             Some(repeated) => {
-                tracing::warn!(
-                    cursor = %repeated,
-                    "MCP Registry pagination repeated a cursor; stopping sync cleanly"
-                );
-                break;
+                return Err(IntegrationError::Other(format!(
+                    "MCP Registry pagination repeated cursor: {repeated}"
+                )));
             }
             None => break,
         }
