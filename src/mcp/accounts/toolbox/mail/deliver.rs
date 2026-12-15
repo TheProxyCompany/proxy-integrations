@@ -116,6 +116,7 @@ async fn dispatch_mail(
                     },
                     thread_id: mail.thread_id.clone(),
                     in_reply_to: mail.in_reply_to.clone(),
+                    references: mail.references.clone(),
                     is_draft: draft,
                 },
                 mode,

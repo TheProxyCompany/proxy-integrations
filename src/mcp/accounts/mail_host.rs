@@ -80,6 +80,7 @@ pub struct OutboundMailRequest {
     pub reply_to_id: Option<String>,
     pub thread_id: Option<String>,
     pub in_reply_to: Option<String>,
+    pub references: Option<String>,
     pub is_draft: bool,
 }
 
