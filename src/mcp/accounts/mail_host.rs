@@ -118,11 +118,21 @@ pub fn staged_mail_sha256(mail: &StagedOutboundMailMove) -> Result<String, Strin
     Ok(hex::encode(Sha256::digest(encoded)))
 }
 
+#[derive(Clone, Copy)]
+pub enum MailDispatchMode<'a> {
+    Draft,
+    ApprovedMove {
+        move_id: &'a str,
+        payload_sha256: &'a str,
+    },
+}
+
 #[async_trait::async_trait]
 pub trait MailHost: Send + Sync {
     async fn stage_outbound_mail_move(
         self: Arc<Self>,
         request: StagedOutboundMailMove,
+        caller: proxy_node_server::mcp_protocol::ToolCaller,
         agent: Option<String>,
         seat: Option<String>,
     ) -> Result<serde_json::Value, String>;
@@ -135,7 +145,7 @@ pub trait MailHost: Send + Sync {
     async fn dispatch(
         self: Arc<Self>,
         request: OutboundMailRequest,
-        approved_move: Option<(&str, &str)>,
+        mode: MailDispatchMode<'_>,
     ) -> Result<ProxyIngMailMessage, String>;
 }
 pub trait Mailbox {
