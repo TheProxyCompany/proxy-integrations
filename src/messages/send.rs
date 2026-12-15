@@ -140,6 +140,15 @@ impl MessagesStore {
         request: &ReviewedMessage,
         source: Option<(&Path, &str)>,
     ) -> Result<SendReceipt, MessagesError> {
+        self.deliver_reviewed_with(request, source, run_osascript)
+    }
+
+    pub fn deliver_reviewed_with(
+        &self,
+        request: &ReviewedMessage,
+        source: Option<(&Path, &str)>,
+        mut runner: impl FnMut(&str, &str, &str) -> Result<(), String>,
+    ) -> Result<SendReceipt, MessagesError> {
         let staged = match (&request.attachment, source) {
             (Some(attachment), Some((path, digest))) => Some(super::attachment::stage_reviewed(
                 path,
@@ -190,7 +199,7 @@ impl MessagesStore {
                 Target::Chat { .. } => TEXT_TO_CHAT,
                 Target::Participant(_) => TEXT_TO_PARTICIPANT,
             };
-            if let Err(error) = send_with_messages(script, text, target) {
+            if let Err(error) = send_with_messages(&mut runner, script, text, target) {
                 receipt.text_status = "unknown";
                 receipt.status = "unknown";
                 receipt.error = Some(error);
@@ -203,7 +212,9 @@ impl MessagesStore {
                 Target::Chat { .. } => FILE_TO_CHAT,
                 Target::Participant(_) => FILE_TO_PARTICIPANT,
             };
-            if let Err(error) = send_with_messages(script, &staged.to_string_lossy(), target) {
+            if let Err(error) =
+                send_with_messages(&mut runner, script, &staged.to_string_lossy(), target)
+            {
                 receipt.attachment_status = "unknown";
                 receipt.status = if receipt.text_status == "sent" {
                     "partial_failure"
@@ -310,16 +321,21 @@ pub fn resolve_target(conn: &Connection, recipient: &str) -> Result<Target, Mess
     Ok(Target::Participant(recipient.to_string()))
 }
 
-fn send_with_messages(script: &str, payload: &str, target: &Target) -> Result<(), String> {
+fn send_with_messages(
+    runner: &mut impl FnMut(&str, &str, &str) -> Result<(), String>,
+    script: &str,
+    payload: &str,
+    target: &Target,
+) -> Result<(), String> {
     let address = match target {
         Target::Chat { guid, .. } => guid.as_str(),
         Target::Participant(handle) => handle.as_str(),
     };
-    match (run_osascript(script, payload, address), target) {
+    match (runner(script, payload, address), target) {
         (Err(error), Target::Chat { guid, .. }) if error.contains("-1728") => {
             let flipped = flip_polarity(guid);
             if flipped != *guid {
-                run_osascript(script, payload, &flipped)
+                runner(script, payload, &flipped)
             } else {
                 Err(error)
             }

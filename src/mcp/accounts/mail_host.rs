@@ -70,6 +70,14 @@ pub fn strip_reply_prefixes(subject: &str) -> &str {
     current
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyIngDispatchOutcome {
+    pub message: ProxyIngMailMessage,
+    pub sent_copy_recorded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_copy_error: Option<String>,
+}
+
 pub struct OutboundMailRequest {
     pub to_addresses: Vec<String>,
     pub cc_addresses: Vec<String>,
@@ -148,7 +156,7 @@ pub trait MailHost: Send + Sync {
         self: Arc<Self>,
         request: OutboundMailRequest,
         mode: MailDispatchMode<'_>,
-    ) -> Result<ProxyIngMailMessage, String>;
+    ) -> Result<ProxyIngDispatchOutcome, String>;
 }
 pub trait Mailbox {
     fn ensure_welcome_proxy_ing_mail(&self) -> Result<(), String>;

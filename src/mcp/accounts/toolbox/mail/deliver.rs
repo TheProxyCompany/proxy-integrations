@@ -70,14 +70,19 @@ pub async fn deliver_direct(
     host: Arc<dyn MailHost>,
 ) -> Result<Value, String> {
     let receipt = dispatch_mail(mail, Some(host), MailDispatchMode::DirectAutonomy).await?;
-    Ok(json!({
+    let mut result = json!({
         "ok": true,
         "sent": true,
         "status": "sent",
         "provider": mail.provider,
         "account": mail.from,
+        "sent_copy_recorded": receipt["sent_copy_recorded"].as_bool().unwrap_or(true),
         "receipt": receipt
-    }))
+    });
+    if let Some(error) = receipt.get("sent_copy_error") {
+        result["sent_copy_error"] = error.clone();
+    }
+    Ok(result)
 }
 
 async fn dispatch_mail(
@@ -129,14 +134,20 @@ async fn dispatch_mail(
                 }
             }
         }
-        return Ok(json!({
+        let mut result = json!({
             "ok": true,
             "status": if draft { "draft" } else { "sent" },
             "provider": mail.provider,
             "account": mail.from,
-            "thread_id": saved.thread_id,
-            "message": saved
-        }));
+            "thread_id": saved.message.thread_id,
+            "sent": !draft,
+            "sent_copy_recorded": saved.sent_copy_recorded,
+            "message": saved.message
+        });
+        if let Some(error) = saved.sent_copy_error {
+            result["sent_copy_error"] = error.into();
+        }
+        return Ok(result);
     }
     let payload = serde_json::to_value(mail).map_err(|error| error.to_string())?;
     let result = bridge(
