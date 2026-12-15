@@ -5,44 +5,99 @@ impl<'a> IntegrationManager<'a> {
         &self,
         entries: &[RegistryEntry],
     ) -> Result<(), IntegrationError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+
         let cached_at = Utc::now().to_rfc3339();
         let tx = self.conn.unchecked_transaction().map_err(|e| {
             IntegrationError::Other(format!("Failed to start mcp_registry transaction: {}", e))
         })?;
 
+        let mut rows_written = 0usize;
         {
             let mut stmt = tx
                 .prepare(
-                    r#"INSERT OR REPLACE INTO mcp_registry
+                    r#"INSERT INTO mcp_registry
                        (name, title, description, version, icon_url, website_url, repository_url,
                         packages_json, remotes_json, categories, keywords, author,
                         published_at, updated_at, cached_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                       ON CONFLICT(name) DO UPDATE SET
+                           title = excluded.title,
+                           description = excluded.description,
+                           version = excluded.version,
+                           icon_url = excluded.icon_url,
+                           website_url = excluded.website_url,
+                           repository_url = excluded.repository_url,
+                           packages_json = excluded.packages_json,
+                           remotes_json = excluded.remotes_json,
+                           categories = excluded.categories,
+                           keywords = excluded.keywords,
+                           author = excluded.author,
+                           published_at = excluded.published_at,
+                           updated_at = excluded.updated_at,
+                           cached_at = excluded.cached_at
+                       WHERE
+                           mcp_registry.title IS NOT excluded.title OR
+                           mcp_registry.description IS NOT excluded.description OR
+                           mcp_registry.version IS NOT excluded.version OR
+                           mcp_registry.icon_url IS NOT excluded.icon_url OR
+                           mcp_registry.website_url IS NOT excluded.website_url OR
+                           mcp_registry.repository_url IS NOT excluded.repository_url OR
+                           mcp_registry.packages_json IS NOT excluded.packages_json OR
+                           mcp_registry.remotes_json IS NOT excluded.remotes_json OR
+                           mcp_registry.categories IS NOT excluded.categories OR
+                           mcp_registry.keywords IS NOT excluded.keywords OR
+                           mcp_registry.author IS NOT excluded.author OR
+                           mcp_registry.published_at IS NOT excluded.published_at OR
+                           mcp_registry.updated_at IS NOT excluded.updated_at"#,
                 )
                 .map_err(|e| {
                     IntegrationError::Other(format!("Failed to prepare mcp_registry upsert: {}", e))
                 })?;
 
             for entry in entries {
-                stmt.execute(params![
-                    &entry.name,
-                    &entry.title,
-                    &entry.description,
-                    &entry.version,
-                    &entry.icon_url,
-                    &entry.website_url,
-                    &entry.repository_url,
-                    &entry.packages_json,
-                    &entry.remotes_json,
-                    &entry.categories,
-                    &entry.keywords,
-                    &entry.author,
-                    &entry.published_at,
-                    &entry.updated_at,
-                    &cached_at,
-                ])
+                rows_written += stmt
+                    .execute(params![
+                        &entry.name,
+                        &entry.title,
+                        &entry.description,
+                        &entry.version,
+                        &entry.icon_url,
+                        &entry.website_url,
+                        &entry.repository_url,
+                        &entry.packages_json,
+                        &entry.remotes_json,
+                        &entry.categories,
+                        &entry.keywords,
+                        &entry.author,
+                        &entry.published_at,
+                        &entry.updated_at,
+                        &cached_at,
+                    ])
+                    .map_err(|e| {
+                        IntegrationError::Other(format!(
+                            "Failed to upsert mcp_registry entry: {}",
+                            e
+                        ))
+                    })?;
+            }
+        }
+
+        // Preserve cache-freshness tracking via MAX(cached_at) without
+        // rewriting unchanged rows into the WAL.
+        if rows_written == 0 {
+            if let Some(last_entry) = entries.last() {
+                tx.execute(
+                    "UPDATE mcp_registry SET cached_at = ?1 WHERE name = ?2",
+                    params![&cached_at, &last_entry.name],
+                )
                 .map_err(|e| {
-                    IntegrationError::Other(format!("Failed to upsert mcp_registry entry: {}", e))
+                    IntegrationError::Other(format!(
+                        "Failed to touch mcp_registry freshness timestamp: {}",
+                        e
+                    ))
                 })?;
             }
         }
@@ -274,4 +329,142 @@ fn parse_github_owner_from_repository_url(repository_url: &str) -> Option<String
     }
 
     Some(owner.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry(index: usize) -> RegistryEntry {
+        RegistryEntry {
+            name: format!("io.example/server-{index:03}"),
+            title: Some(format!("Server {index}")),
+            description: Some(format!("Description {index}")),
+            version: Some("1.0.0".to_string()),
+            icon_url: None,
+            website_url: Some(format!("https://example.com/{index}")),
+            repository_url: None,
+            packages_json: Some("[]".to_string()),
+            remotes_json: Some("[]".to_string()),
+            categories: Some("developer".to_string()),
+            keywords: Some("mcp".to_string()),
+            author: Some("Example".to_string()),
+            published_at: Some("2026-01-01T00:00:00Z".to_string()),
+            updated_at: Some("2026-01-02T00:00:00Z".to_string()),
+            cached_at: String::new(),
+        }
+    }
+
+    fn setup_registry_db() -> Connection {
+        let conn = Connection::open_in_memory().expect("open in-memory db");
+        schema::init_registry_schema(&conn).expect("init registry schema");
+        conn
+    }
+
+    #[test]
+    fn upsert_registry_entries_empty_slice_is_noop() {
+        let conn = setup_registry_db();
+        let manager = IntegrationManager::new(&conn);
+        let before = conn.total_changes();
+        manager
+            .upsert_registry_entries(&[])
+            .expect("empty upsert succeeds");
+        assert_eq!(conn.total_changes(), before);
+        assert_eq!(manager.get_registry_count().expect("count"), 0);
+        assert_eq!(
+            manager.get_registry_last_cached_at().expect("cached_at"),
+            None
+        );
+    }
+
+    #[test]
+    fn upsert_registry_entries_skips_unchanged_rows_and_advances_freshness() {
+        let conn = setup_registry_db();
+        let manager = IntegrationManager::new(&conn);
+        let entries: Vec<RegistryEntry> = (0..50).map(sample_entry).collect();
+
+        let before_insert = conn.total_changes();
+        manager
+            .upsert_registry_entries(&entries)
+            .expect("initial upsert succeeds");
+        assert_eq!(conn.total_changes() - before_insert, 50);
+
+        let stale_ts = "2026-01-01T00:00:00Z";
+        conn.execute("UPDATE mcp_registry SET cached_at = ?1", params![stale_ts])
+            .expect("backdate cached_at");
+
+        let before_refresh = conn.total_changes();
+        manager
+            .upsert_registry_entries(&entries)
+            .expect("unchanged refresh succeeds");
+        // Only the single freshness touch should write a row.
+        assert_eq!(conn.total_changes() - before_refresh, 1);
+
+        let last_cached = manager
+            .get_registry_last_cached_at()
+            .expect("last cached_at")
+            .expect("non-empty cached_at");
+        assert!(last_cached.as_str() > stale_ts);
+
+        let untouched_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mcp_registry WHERE cached_at = ?1",
+                params![stale_ts],
+                |row| row.get(0),
+            )
+            .expect("count untouched rows");
+        assert_eq!(untouched_count, 49);
+    }
+
+    #[test]
+    fn upsert_registry_entries_updates_only_changed_rows_including_null_transitions() {
+        let conn = setup_registry_db();
+        let manager = IntegrationManager::new(&conn);
+        let mut entries: Vec<RegistryEntry> = (0..20).map(sample_entry).collect();
+
+        manager
+            .upsert_registry_entries(&entries)
+            .expect("initial upsert succeeds");
+
+        let stale_ts = "2026-01-01T00:00:00Z";
+        conn.execute("UPDATE mcp_registry SET cached_at = ?1", params![stale_ts])
+            .expect("backdate cached_at");
+
+        // Modify two rows: one Some -> Some, one None -> Some.
+        entries[3].version = Some("1.1.0".to_string());
+        entries[7].icon_url = Some("https://example.com/icon.png".to_string());
+
+        let before_update = conn.total_changes();
+        manager
+            .upsert_registry_entries(&entries)
+            .expect("partial update succeeds");
+        assert_eq!(conn.total_changes() - before_update, 2);
+
+        let updated_three = manager
+            .get_registry_entry(&entries[3].name)
+            .expect("get entry 3")
+            .expect("entry 3 exists");
+        assert_eq!(updated_three.version.as_deref(), Some("1.1.0"));
+        assert!(updated_three.cached_at.as_str() > stale_ts);
+
+        let untouched_zero = manager
+            .get_registry_entry(&entries[0].name)
+            .expect("get entry 0")
+            .expect("entry 0 exists");
+        assert_eq!(untouched_zero.cached_at, stale_ts);
+
+        // Verify Some -> None transition is also detected by IS NOT.
+        entries[7].icon_url = None;
+        let before_clear = conn.total_changes();
+        manager
+            .upsert_registry_entries(&entries)
+            .expect("clear field succeeds");
+        assert_eq!(conn.total_changes() - before_clear, 1);
+
+        let cleared_seven = manager
+            .get_registry_entry(&entries[7].name)
+            .expect("get entry 7")
+            .expect("entry 7 exists");
+        assert_eq!(cleared_seven.icon_url, None);
+    }
 }
