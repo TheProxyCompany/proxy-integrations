@@ -65,6 +65,21 @@ pub async fn deliver_approved(
     .await
 }
 
+pub async fn deliver_direct(
+    mail: &StagedOutboundMailMove,
+    host: Arc<dyn MailHost>,
+) -> Result<Value, String> {
+    let receipt = dispatch_mail(mail, Some(host), MailDispatchMode::DirectAutonomy).await?;
+    Ok(json!({
+        "ok": true,
+        "sent": true,
+        "status": "sent",
+        "provider": mail.provider,
+        "account": mail.from,
+        "receipt": receipt
+    }))
+}
+
 async fn dispatch_mail(
     mail: &StagedOutboundMailMove,
     host: Option<Arc<dyn MailHost>>,

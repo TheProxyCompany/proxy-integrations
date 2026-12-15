@@ -125,6 +125,7 @@ pub enum MailDispatchMode<'a> {
         move_id: &'a str,
         payload_sha256: &'a str,
     },
+    DirectAutonomy,
 }
 
 #[async_trait::async_trait]
