@@ -76,7 +76,7 @@ pub async fn deliver_direct(
         "status": "sent",
         "provider": mail.provider,
         "account": mail.from,
-        "sent_copy_recorded": receipt["sent_copy_recorded"].as_bool().unwrap_or(true),
+        "sent_copy_recorded": receipt.get("sent_copy_recorded").and_then(Value::as_bool),
         "receipt": receipt
     });
     if let Some(error) = receipt.get("sent_copy_error") {
