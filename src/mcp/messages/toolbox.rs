@@ -85,7 +85,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
         tool(
             "messages_send",
             "Send Message",
-            "Propose a message to a phone number, email address or existing chat. Include text, one local photo or video, or both. Proxy snapshots the attachment and shows the exact recipient and content for approval. A pending Move is not a send receipt; do not resubmit it.",
+            "Send or propose a message to a phone number, email address or existing chat. Include text, one local photo or video, or both. By default this stages a pending Move (status: \"pending\", sent: false, move_id); do not resubmit it. When Agent Send Text is enabled on this Mac, local sends deliver immediately and return sent: true with the delivery receipt.",
             json!({
                 "type":"object",
                 "properties":{
