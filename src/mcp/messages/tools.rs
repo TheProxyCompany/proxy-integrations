@@ -79,7 +79,7 @@ pub(super) async fn handle_tool_call(
                 if let Some(ref mut text) = request.text {
                     *text = text.replace(" \u{2014} ", " - ").replace('\u{2014}', "-");
                 }
-                host.propose(request, agent, seat)
+                host.propose(request, call.caller, agent, seat)
                     .await
                     .map(ToolCallResult::structured)
                     .unwrap_or_else(ToolCallResult::error)

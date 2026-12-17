@@ -11,13 +11,14 @@ pub trait MessageApprovalHost: Send + Sync {
     async fn propose(
         self: Arc<Self>,
         request: crate::messages::SendRequest,
+        caller: ToolCaller,
         agent: Option<String>,
         seat: Option<String>,
     ) -> Result<serde_json::Value, String>;
 }
 
 use proxy_node_server::mcp_protocol::{
-    ServerInfo, ToolCallRequest, ToolCallResult, ToolDefinition,
+    ServerInfo, ToolCallRequest, ToolCallResult, ToolCaller, ToolDefinition,
 };
 use proxy_node_server::mcp_server::McpToolSurface;
 
