@@ -1,6 +1,11 @@
 use super::*;
 
 impl<'a> IntegrationManager<'a> {
+    /// Write the entries whose payload differs from the cached row. An
+    /// unchanged entry writes nothing, so a refresh with no upstream change
+    /// leaves the database file and its WAL untouched. A changed entry takes
+    /// the completed-sync mark with it in the same transaction, so a refresh
+    /// that stops part way leaves a cache that reads as stale.
     pub fn upsert_registry_entries(
         &self,
         entries: &[RegistryEntry],
@@ -14,10 +19,10 @@ impl<'a> IntegrationManager<'a> {
             IntegrationError::Other(format!("Failed to start mcp_registry transaction: {}", e))
         })?;
 
-        let mut rows_written = 0usize;
+        let mut changed = 0;
         {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     r#"INSERT INTO mcp_registry
                        (name, title, description, version, icon_url, website_url, repository_url,
                         packages_json, remotes_json, categories, keywords, author,
@@ -58,7 +63,7 @@ impl<'a> IntegrationManager<'a> {
                 })?;
 
             for entry in entries {
-                rows_written += stmt
+                changed += stmt
                     .execute(params![
                         &entry.name,
                         &entry.title,
@@ -84,22 +89,11 @@ impl<'a> IntegrationManager<'a> {
                     })?;
             }
         }
-
-        // Preserve cache-freshness tracking via MAX(cached_at) without
-        // rewriting unchanged rows into the WAL.
-        if rows_written == 0 {
-            if let Some(last_entry) = entries.last() {
-                tx.execute(
-                    "UPDATE mcp_registry SET cached_at = ?1 WHERE name = ?2",
-                    params![&cached_at, &last_entry.name],
-                )
+        if changed > 0 {
+            tx.execute("DELETE FROM mcp_registry_sync_state WHERE id = 1", [])
                 .map_err(|e| {
-                    IntegrationError::Other(format!(
-                        "Failed to touch mcp_registry freshness timestamp: {}",
-                        e
-                    ))
+                    IntegrationError::Other(format!("Failed to clear mcp_registry sync: {}", e))
                 })?;
-            }
         }
 
         tx.commit().map_err(|e| {
@@ -107,6 +101,44 @@ impl<'a> IntegrationManager<'a> {
         })?;
 
         Ok(())
+    }
+
+    /// Record that a whole catalog sync finished. The caller that splits a
+    /// sync across several `upsert_registry_entries` calls runs this after the
+    /// last one, so an interrupted sync never reads as fresh.
+    pub fn mark_registry_sync_completed(&self) -> Result<(), IntegrationError> {
+        self.conn
+            .execute(
+                "INSERT INTO mcp_registry_sync_state (id, synced_at) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| {
+                IntegrationError::Other(format!("Failed to mark mcp_registry sync: {}", e))
+            })?;
+        Ok(())
+    }
+
+    /// Whether the cache holds entries from a whole sync that finished less
+    /// than `max_age` ago.
+    pub fn is_registry_cache_fresh(
+        &self,
+        max_age: chrono::Duration,
+    ) -> Result<bool, IntegrationError> {
+        let synced_at: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT synced_at FROM mcp_registry_sync_state
+                 WHERE id = 1 AND EXISTS (SELECT 1 FROM mcp_registry)",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| IntegrationError::Other(format!("Query error: {}", e)))?;
+
+        Ok(synced_at
+            .and_then(|synced_at| DateTime::parse_from_rfc3339(&synced_at).ok())
+            .is_some_and(|synced_at| Utc::now().signed_duration_since(synced_at) < max_age))
     }
 
     /// Search cached MCP registry entries with optional query/category filters.
@@ -220,14 +252,6 @@ impl<'a> IntegrationManager<'a> {
             ))
         })
     }
-
-    pub fn get_registry_last_cached_at(&self) -> Result<Option<String>, IntegrationError> {
-        self.conn
-            .query_row("SELECT MAX(cached_at) FROM mcp_registry", [], |row| {
-                row.get(0)
-            })
-            .map_err(|e| IntegrationError::Other(format!("Query error: {}", e)))
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -335,15 +359,17 @@ fn parse_github_owner_from_repository_url(repository_url: &str) -> Option<String
 mod tests {
     use super::*;
 
+    const DAY: chrono::Duration = chrono::Duration::hours(24);
+
     fn sample_entry(index: usize) -> RegistryEntry {
         RegistryEntry {
-            name: format!("io.example/server-{index:03}"),
+            name: format!("io.example/server-{index:04}"),
             title: Some(format!("Server {index}")),
             description: Some(format!("Description {index}")),
             version: Some("1.0.0".to_string()),
-            icon_url: None,
+            icon_url: Some("https://example.com/icon.png".to_string()),
             website_url: Some(format!("https://example.com/{index}")),
-            repository_url: None,
+            repository_url: Some("https://example.com/repository".to_string()),
             packages_json: Some("[]".to_string()),
             remotes_json: Some("[]".to_string()),
             categories: Some("developer".to_string()),
@@ -355,116 +381,217 @@ mod tests {
         }
     }
 
-    fn setup_registry_db() -> Connection {
-        let conn = Connection::open_in_memory().expect("open in-memory db");
+    /// A file-backed WAL database, as proxy.db is, that never checkpoints, so
+    /// the WAL file grows by every frame a write commits.
+    fn open_registry_db() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let conn = Connection::open(dir.path().join("registry.db")).expect("open db");
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .expect("enable WAL");
+        conn.pragma_update(None, "wal_autocheckpoint", 0)
+            .expect("disable checkpoints");
         schema::init_registry_schema(&conn).expect("init registry schema");
-        conn
+        (dir, conn)
+    }
+
+    fn wal_bytes(dir: &tempfile::TempDir) -> u64 {
+        std::fs::metadata(dir.path().join("registry.db-wal"))
+            .expect("WAL file")
+            .len()
+    }
+
+    fn stored_payload(manager: &IntegrationManager, name: &str) -> serde_json::Value {
+        payload(
+            &manager
+                .get_registry_entry(name)
+                .expect("read entry")
+                .expect("entry exists"),
+        )
+    }
+
+    fn payload(entry: &RegistryEntry) -> serde_json::Value {
+        let mut value = serde_json::to_value(entry).expect("serialize entry");
+        value["cached_at"].take();
+        value
+    }
+
+    fn names(entries: &[RegistryEntry]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.name.as_str()).collect()
     }
 
     #[test]
-    fn upsert_registry_entries_empty_slice_is_noop() {
-        let conn = setup_registry_db();
+    fn an_unchanged_refresh_writes_no_row_and_no_wal_frame() {
+        let (dir, conn) = open_registry_db();
         let manager = IntegrationManager::new(&conn);
-        let before = conn.total_changes();
+        let entries: Vec<RegistryEntry> = (0..1250).map(sample_entry).collect();
+
+        let empty_wal = wal_bytes(&dir);
+        let before_cold = conn.total_changes();
+        for chunk in entries.chunks(500) {
+            manager.upsert_registry_entries(chunk).expect("cold upsert");
+        }
+        assert_eq!(conn.total_changes() - before_cold, 1250);
+        manager.mark_registry_sync_completed().expect("mark sync");
+        let cold_wal = wal_bytes(&dir);
+        assert!(cold_wal > empty_wal);
+
+        let before_warm = conn.total_changes();
+        for chunk in entries.chunks(500) {
+            manager.upsert_registry_entries(chunk).expect("warm upsert");
+        }
+        manager.upsert_registry_entries(&[]).expect("empty upsert");
+        assert_eq!(conn.total_changes(), before_warm);
+        assert_eq!(wal_bytes(&dir), cold_wal);
+    }
+
+    #[test]
+    fn the_cache_is_fresh_only_after_a_whole_sync_is_marked() {
+        let (_dir, conn) = open_registry_db();
+        let manager = IntegrationManager::new(&conn);
+        let mut entries: Vec<RegistryEntry> = (0..1000).map(sample_entry).collect();
+        let fresh = || {
+            manager
+                .is_registry_cache_fresh(DAY)
+                .expect("read freshness")
+        };
+
+        // A sync of nothing is not a cache.
+        manager.upsert_registry_entries(&[]).expect("empty upsert");
+        manager.mark_registry_sync_completed().expect("mark empty");
+        assert!(!fresh());
+        conn.execute("DELETE FROM mcp_registry_sync_state", [])
+            .expect("clear the empty mark");
+
+        // A cold sync that stops after its first chunk.
         manager
-            .upsert_registry_entries(&[])
-            .expect("empty upsert succeeds");
-        assert_eq!(conn.total_changes(), before);
-        assert_eq!(manager.get_registry_count().expect("count"), 0);
-        assert_eq!(
-            manager.get_registry_last_cached_at().expect("cached_at"),
-            None
-        );
-    }
+            .upsert_registry_entries(&entries[..500])
+            .expect("first chunk");
+        assert!(!fresh());
 
-    #[test]
-    fn upsert_registry_entries_skips_unchanged_rows_and_advances_freshness() {
-        let conn = setup_registry_db();
-        let manager = IntegrationManager::new(&conn);
-        let entries: Vec<RegistryEntry> = (0..50).map(sample_entry).collect();
-
-        let before_insert = conn.total_changes();
         manager
             .upsert_registry_entries(&entries)
-            .expect("initial upsert succeeds");
-        assert_eq!(conn.total_changes() - before_insert, 50);
+            .expect("whole sync");
+        manager.mark_registry_sync_completed().expect("mark sync");
+        assert!(fresh());
 
-        let stale_ts = "2026-01-01T00:00:00Z";
-        conn.execute("UPDATE mcp_registry SET cached_at = ?1", params![stale_ts])
-            .expect("backdate cached_at");
+        // An expired cache whose refresh rewrites its first chunk, then stops.
+        let expired = (Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+        conn.execute(
+            "UPDATE mcp_registry_sync_state SET synced_at = ?1",
+            params![expired],
+        )
+        .expect("expire the cache");
+        assert!(!fresh());
+        for entry in &mut entries[..500] {
+            entry.version = Some("2.0.0".to_string());
+        }
+        manager
+            .upsert_registry_entries(&entries[..500])
+            .expect("first refresh chunk");
+        assert!(!fresh());
 
-        let before_refresh = conn.total_changes();
+        manager
+            .upsert_registry_entries(&entries[500..])
+            .expect("second refresh chunk");
+        manager
+            .mark_registry_sync_completed()
+            .expect("mark refresh");
+        assert!(fresh());
+
+        // A fresh cache whose refresh rewrites its first chunk, then stops.
+        for entry in &mut entries {
+            entry.version = Some("3.0.0".to_string());
+        }
+        manager
+            .upsert_registry_entries(&entries[..500])
+            .expect("first forced chunk");
+        assert!(!fresh());
+
+        manager
+            .upsert_registry_entries(&entries[500..])
+            .expect("second forced chunk");
+        manager
+            .mark_registry_sync_completed()
+            .expect("mark forced refresh");
+        assert!(fresh());
+
+        // A refresh that changes nothing leaves the mark alone.
         manager
             .upsert_registry_entries(&entries)
-            .expect("unchanged refresh succeeds");
-        // Only the single freshness touch should write a row.
-        assert_eq!(conn.total_changes() - before_refresh, 1);
-
-        let last_cached = manager
-            .get_registry_last_cached_at()
-            .expect("last cached_at")
-            .expect("non-empty cached_at");
-        assert!(last_cached.as_str() > stale_ts);
-
-        let untouched_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM mcp_registry WHERE cached_at = ?1",
-                params![stale_ts],
-                |row| row.get(0),
-            )
-            .expect("count untouched rows");
-        assert_eq!(untouched_count, 49);
+            .expect("unchanged refresh");
+        assert!(fresh());
     }
 
     #[test]
-    fn upsert_registry_entries_updates_only_changed_rows_including_null_transitions() {
-        let conn = setup_registry_db();
+    fn a_change_to_any_payload_column_rewrites_only_that_row_and_is_searchable() {
+        type SetColumn = fn(&mut RegistryEntry, Option<String>);
+        let columns: [(&str, SetColumn); 13] = [
+            ("title", |entry, value| entry.title = value),
+            ("description", |entry, value| entry.description = value),
+            ("version", |entry, value| entry.version = value),
+            ("icon_url", |entry, value| entry.icon_url = value),
+            ("website_url", |entry, value| entry.website_url = value),
+            ("repository_url", |entry, value| {
+                entry.repository_url = value
+            }),
+            ("packages_json", |entry, value| entry.packages_json = value),
+            ("remotes_json", |entry, value| entry.remotes_json = value),
+            ("categories", |entry, value| entry.categories = value),
+            ("keywords", |entry, value| entry.keywords = value),
+            ("author", |entry, value| entry.author = value),
+            ("published_at", |entry, value| entry.published_at = value),
+            ("updated_at", |entry, value| entry.updated_at = value),
+        ];
+
+        let (_dir, conn) = open_registry_db();
         let manager = IntegrationManager::new(&conn);
         let mut entries: Vec<RegistryEntry> = (0..20).map(sample_entry).collect();
-
         manager
             .upsert_registry_entries(&entries)
-            .expect("initial upsert succeeds");
+            .expect("cold upsert");
 
-        let stale_ts = "2026-01-01T00:00:00Z";
-        conn.execute("UPDATE mcp_registry SET cached_at = ?1", params![stale_ts])
-            .expect("backdate cached_at");
+        // Each column changes on its own row, to NULL and back to a value,
+        // inside a chunk whose other 19 rows are unchanged.
+        for (row, (column, set)) in columns.iter().enumerate() {
+            for value in [None, Some(format!("changed {column}"))] {
+                set(&mut entries[row], value.clone());
+                let before = conn.total_changes();
+                manager.upsert_registry_entries(&entries).expect("refresh");
+                assert_eq!(
+                    conn.total_changes() - before,
+                    1,
+                    "{column} becomes {value:?}"
+                );
+                assert_eq!(
+                    stored_payload(&manager, &entries[row].name),
+                    payload(&entries[row]),
+                    "{column} becomes {value:?}"
+                );
+            }
+        }
 
-        // Modify two rows: one Some -> Some, one None -> Some.
-        entries[3].version = Some("1.1.0".to_string());
-        entries[7].icon_url = Some("https://example.com/icon.png".to_string());
-
-        let before_update = conn.total_changes();
-        manager
-            .upsert_registry_entries(&entries)
-            .expect("partial update succeeds");
-        assert_eq!(conn.total_changes() - before_update, 2);
-
-        let updated_three = manager
-            .get_registry_entry(&entries[3].name)
-            .expect("get entry 3")
-            .expect("entry 3 exists");
-        assert_eq!(updated_three.version.as_deref(), Some("1.1.0"));
-        assert!(updated_three.cached_at.as_str() > stale_ts);
-
-        let untouched_zero = manager
-            .get_registry_entry(&entries[0].name)
-            .expect("get entry 0")
-            .expect("entry 0 exists");
-        assert_eq!(untouched_zero.cached_at, stale_ts);
-
-        // Verify Some -> None transition is also detected by IS NOT.
-        entries[7].icon_url = None;
-        let before_clear = conn.total_changes();
-        manager
-            .upsert_registry_entries(&entries)
-            .expect("clear field succeeds");
-        assert_eq!(conn.total_changes() - before_clear, 1);
-
-        let cleared_seven = manager
-            .get_registry_entry(&entries[7].name)
-            .expect("get entry 7")
-            .expect("entry 7 exists");
-        assert_eq!(cleared_seven.icon_url, None);
+        let search = |query, category, sort| {
+            manager
+                .get_registry_entries(query, category, sort, 1, 0)
+                .expect("search registry")
+        };
+        for (row, query) in [
+            (0, "changed title"),
+            (1, "changed description"),
+            (9, "changed keywords"),
+        ] {
+            assert_eq!(
+                names(&search(Some(query), None, None)),
+                [entries[row].name.as_str()]
+            );
+        }
+        assert_eq!(
+            names(&search(None, Some("changed categories"), None)),
+            [entries[8].name.as_str()]
+        );
+        assert_eq!(
+            names(&search(None, None, Some("updated"))),
+            [entries[12].name.as_str()]
+        );
     }
 }
