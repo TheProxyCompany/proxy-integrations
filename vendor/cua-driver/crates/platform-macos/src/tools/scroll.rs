@@ -530,6 +530,7 @@ impl Tool for ScrollTool {
         }
 
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
+        let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
         let mut _mutation_lease: Option<super::BackgroundMutationLease> = None;
 
         // AppKit exposes vertical scroll-bar buttons beneath the text area's
@@ -566,8 +567,14 @@ impl Tool for ScrollTool {
                 let direction_for_ax = direction.clone();
                 let by_for_ax = by.clone();
                 let foreground = delivery_mode.is_foreground();
-                let ax_result =
-                    tokio::task::spawn_blocking(move || -> anyhow::Result<(bool, bool)> {
+                let ax_result = tokio::task::spawn_blocking(
+                    move || -> anyhow::Result<(bool, bool, Option<(f64, f64)>, Option<[f64; 4]>)> {
+                        let center = unsafe {
+                            element_screen_center(element_guard.as_ptr() as AXUIElementRef)
+                        };
+                        let rect = unsafe {
+                            element_screen_rect(element_guard.as_ptr() as AXUIElementRef)
+                        };
                         if foreground {
                             let mut delivered = false;
                             let fronted = crate::input::skylight::with_foreground_assist(
@@ -586,7 +593,7 @@ impl Tool for ScrollTool {
                                     Ok(())
                                 },
                             )?;
-                            Ok((delivered, fronted))
+                            Ok((delivered, fronted, center, rect))
                         } else {
                             Ok((
                                 unsafe {
@@ -598,12 +605,31 @@ impl Tool for ScrollTool {
                                     )
                                 },
                                 false,
+                                center,
+                                rect,
                             ))
                         }
-                    })
-                    .await;
+                    },
+                )
+                .await;
                 match ax_result {
-                    Ok(Ok((true, fronted))) => {
+                    Ok(Ok((true, fronted, center, rect))) => {
+                        if let Some((cx, cy)) = center {
+                            crate::cursor::overlay::send_command(
+                                cursor_key.clone(),
+                                cursor_overlay::OverlayCommand::PinAbove(wid as u64),
+                            );
+                            crate::cursor::overlay::animate_cursor_to_target(
+                                cursor_key.clone(),
+                                cx,
+                                cy,
+                                rect,
+                            )
+                            .await;
+                            self.state
+                                .cursor_registry
+                                .update_position(&cursor_key, cx, cy);
+                        }
                         let out = ToolResult::text(format!(
                             "Scrolled native macOS control {direction} by {by} x {amount} through AX."
                         ))
@@ -619,7 +645,7 @@ impl Tool for ScrollTool {
                         )
                         .await;
                     }
-                    Ok(Ok((false, _))) => {}
+                    Ok(Ok((false, _, _, _))) => {}
                     Ok(Err(error)) => {
                         return ToolResult::error(format!("Native AX scroll failed: {error}"));
                     }
@@ -639,7 +665,6 @@ impl Tool for ScrollTool {
 
         let (delta_y, delta_x, wheel_ticks, total_px) =
             compute_scroll_deltas(&direction, &by, amount, pixels_opt);
-        let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
 
         // Resolve a screen-space wheel target unless `mode == "key"` was explicitly requested.
         let wheel_target: Option<WheelTarget> = if mode == "key" {
