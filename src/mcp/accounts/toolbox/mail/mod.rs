@@ -4,7 +4,7 @@ mod compose;
 mod deliver;
 mod proxy_ing;
 
-pub use deliver::{compose, deliver_approved, save_draft};
+pub use deliver::{compose, deliver_approved, deliver_direct, save_draft};
 
 use std::sync::Arc;
 
@@ -116,7 +116,7 @@ pub fn tools() -> Vec<ToolDefinition> {
             name: "mail_send".to_string(),
             title: Some("Send Mail".to_string()),
             description:
-                "Start an email or pass reply_to_id to reply in its original thread. Agent sends await approval in Proxy."
+                "Send an email or pass reply_to_id to reply in its original thread. By default agent sends stage a pending Move (status: \"pending\", sent: false, move_id); do not resubmit it. When Agent Send Email is enabled on this Mac, local sends deliver immediately and return sent: true with the provider receipt."
                     .to_string(),
             annotations: write_annotations(),
             input_schema: compose_schema(&provider_enum),
