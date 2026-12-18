@@ -310,6 +310,13 @@ pub fn init_registry_schema(conn: &Connection) -> Result<(), IntegrationError> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_mcp_registry_cached_at ON mcp_registry(cached_at);
+
+        -- When the last whole catalog sync finished. A row's cached_at says
+        -- when that row last changed, which a partial sync also moves.
+        CREATE TABLE IF NOT EXISTS mcp_registry_sync_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            synced_at TEXT NOT NULL
+        );
     "#,
     )
     .map_err(|e| IntegrationError::Other(format!("Failed to init mcp registry schema: {}", e)))?;
