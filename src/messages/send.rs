@@ -5,20 +5,18 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use super::attachment::{review_bytes, validate_attachment, Attachment};
 use super::{MessagesError, MessagesStore};
 
 const MAX_TEXT_CHARS: usize = 10_000;
-const MAX_ATTACHMENT_BYTES: u64 = 20_000_000;
 const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(20);
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-const STAGING_PREFIX: &str = "proxy-message-";
-const STAGING_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 static SEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const TEXT_TO_CHAT: &str = "on run argv
@@ -72,31 +70,108 @@ pub struct SendReceipt {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
     Chat { row_id: i64, guid: String },
     Participant(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewedMessage {
+    pub target: Target,
+    pub text: Option<String>,
+    pub attachment: Option<ReviewedAttachment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewedAttachment {
+    pub filename: String,
+    pub mime_type: String,
+    pub reference: String,
+}
+
+impl ReviewedMessage {
+    pub fn recipient(&self) -> &str {
+        match &self.target {
+            Target::Chat { guid, .. } => guid,
+            Target::Participant(handle) => handle,
+        }
+    }
 }
 
 #[derive(Debug)]
 struct Validated {
     recipient: String,
     text: Option<String>,
-    attachment: Option<(PathBuf, &'static str, u64)>,
+    attachment: Option<Attachment>,
 }
 
 impl MessagesStore {
-    pub fn send(&self, request: SendRequest) -> Result<SendReceipt, MessagesError> {
-        let request = validate(request)?;
+    pub fn prepare_send(
+        &self,
+        request: SendRequest,
+        snapshot: impl FnOnce(&Path, &str, &[u8]) -> Result<String, MessagesError>,
+    ) -> Result<ReviewedMessage, MessagesError> {
+        let mut request = validate(request)?;
         let conn = self.open()?;
         let target = resolve_target(&conn, &request.recipient)?;
+        let attachment = request
+            .attachment
+            .as_mut()
+            .map(|attachment| {
+                let (filename, mime_type, bytes) = review_bytes(attachment)?;
+                let reference = snapshot(Path::new(&filename), mime_type, &bytes)?;
+                Ok::<_, MessagesError>(ReviewedAttachment {
+                    filename,
+                    mime_type: mime_type.into(),
+                    reference,
+                })
+            })
+            .transpose()?;
+        Ok(ReviewedMessage {
+            target,
+            text: request.text,
+            attachment,
+        })
+    }
+
+    pub fn deliver_reviewed(
+        &self,
+        request: &ReviewedMessage,
+        source: Option<(&Path, &str)>,
+    ) -> Result<SendReceipt, MessagesError> {
+        self.deliver_reviewed_with(request, source, run_osascript)
+    }
+
+    pub fn deliver_reviewed_with(
+        &self,
+        request: &ReviewedMessage,
+        source: Option<(&Path, &str)>,
+        mut runner: impl FnMut(&str, &str, &str) -> Result<(), String>,
+    ) -> Result<SendReceipt, MessagesError> {
+        let staged = match (&request.attachment, source) {
+            (Some(attachment), Some((path, digest))) => Some(super::attachment::stage_reviewed(
+                path,
+                &attachment.filename,
+                &attachment.mime_type,
+                digest,
+            )?),
+            (None, None) => None,
+            _ => {
+                return Err(MessagesError::InvalidArgument(
+                    "The reviewed attachment is unavailable".into(),
+                ))
+            }
+        };
+        let conn = self.open()?;
+        let target = &request.target;
         let chat_guid = match &target {
             Target::Chat { guid, .. } => Some(guid.clone()),
             Target::Participant(_) => None,
         };
         let mut receipt = SendReceipt {
             success: false,
-            recipient: request.recipient.clone(),
+            recipient: request.recipient().to_owned(),
             chat_guid,
             transport: "Messages",
             status: "not_sent",
@@ -113,14 +188,7 @@ impl MessagesStore {
             delivery_status: "unconfirmed",
             message_row_ids: Vec::new(),
             retry_safe: false,
-            attachment: request
-                .attachment
-                .as_ref()
-                .map(|(path, mime_type, size_bytes)| SentAttachment {
-                    path: path.clone(),
-                    mime_type,
-                    size_bytes: *size_bytes,
-                }),
+            attachment: staged.as_ref().map(|(_, receipt)| receipt.clone()),
             error: None,
         };
 
@@ -131,7 +199,7 @@ impl MessagesStore {
                 Target::Chat { .. } => TEXT_TO_CHAT,
                 Target::Participant(_) => TEXT_TO_PARTICIPANT,
             };
-            if let Err(error) = send_with_messages(script, text, &target) {
+            if let Err(error) = send_with_messages(&mut runner, script, text, target) {
                 receipt.text_status = "unknown";
                 receipt.status = "unknown";
                 receipt.error = Some(error);
@@ -139,24 +207,14 @@ impl MessagesStore {
             }
             receipt.text_status = "sent";
         }
-        if let Some((path, mime_type, _)) = &request.attachment {
-            let staged = match stage(path, mime_type) {
-                Ok(staged) => staged,
-                Err(error) => {
-                    receipt.status = if receipt.text_status == "sent" {
-                        "partial_failure"
-                    } else {
-                        "not_sent"
-                    };
-                    receipt.error = Some(error.to_string());
-                    return Ok(receipt);
-                }
-            };
+        if let Some((staged, _)) = staged {
             let script = match target {
                 Target::Chat { .. } => FILE_TO_CHAT,
                 Target::Participant(_) => FILE_TO_PARTICIPANT,
             };
-            if let Err(error) = send_with_messages(script, &staged.to_string_lossy(), &target) {
+            if let Err(error) =
+                send_with_messages(&mut runner, script, &staged.to_string_lossy(), target)
+            {
                 receipt.attachment_status = "unknown";
                 receipt.status = if receipt.text_status == "sent" {
                     "partial_failure"
@@ -171,8 +229,14 @@ impl MessagesStore {
 
         let expect_text = request.text.is_some();
         let expect_attachment = request.attachment.is_some();
-        match confirm(&conn, &target, baseline, expect_text, expect_attachment) {
-            Ok(rows) => finalize_receipt(&mut receipt, &rows, expect_text, expect_attachment),
+        match confirm(
+            &conn,
+            target,
+            baseline,
+            request.text.as_deref(),
+            receipt.attachment.as_ref(),
+        ) {
+            Ok(outcomes) => finalize_receipt(&mut receipt, outcomes),
             Err(error) => {
                 receipt.success = false;
                 receipt.status = "unconfirmed";
@@ -227,71 +291,6 @@ fn validate(request: SendRequest) -> Result<Validated, MessagesError> {
     })
 }
 
-/// The file must be a regular local JPEG, PNG, GIF, MP4 or MOV whose content
-/// header verifies as a supported media type (JPEG/PNG extensions are normalized
-/// when staged). Messages.app checks the media again when it imports.
-fn validate_attachment(path: &Path) -> Result<(PathBuf, &'static str, u64), MessagesError> {
-    let invalid =
-        |message: &str| MessagesError::InvalidArgument(format!("attachment_path {message}"));
-    if !path.is_absolute() {
-        return Err(invalid("must be an absolute local file path"));
-    }
-    let sensitive = [".ssh", ".aws", ".azure", ".gnupg", ".kube", "keychains"];
-    let hidden_file = path
-        .file_name()
-        .map(|name| name.to_string_lossy().starts_with('.'))
-        .unwrap_or(true);
-    if hidden_file
-        || path.components().any(|component| {
-            sensitive.contains(
-                &component
-                    .as_os_str()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .as_str(),
-            )
-        })
-        || path.starts_with("/etc")
-        || path.starts_with("/private/etc")
-    {
-        return Err(invalid("must not name a hidden or credential file"));
-    }
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|_| invalid("must be an existing readable file"))?;
-    if !metadata.is_file() {
-        return Err(invalid(
-            "must be a regular file, not a symlink or directory",
-        ));
-    }
-    let size = metadata.len();
-    if size == 0 || size > MAX_ATTACHMENT_BYTES {
-        return Err(invalid(&format!(
-            "must contain 1...{MAX_ATTACHMENT_BYTES} bytes"
-        )));
-    }
-    let extension = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let mut header = [0u8; 12];
-    let read = std::fs::File::open(path)
-        .and_then(|mut file| file.read(&mut header))
-        .map_err(|_| invalid("must be readable"))?;
-    let header = &header[..read];
-    let mime_type = match extension.as_str() {
-        "jpg" | "jpeg" | "png" if header.starts_with(&[0xFF, 0xD8, 0xFF]) => "image/jpeg",
-        "png" | "jpg" | "jpeg" if header.starts_with(&[0x89, b'P', b'N', b'G']) => "image/png",
-        "gif" if header.starts_with(b"GIF8") => "image/gif",
-        "mp4" if header.len() >= 8 && &header[4..8] == b"ftyp" => "video/mp4",
-        "mov" if header.len() >= 8 && &header[4..8] == b"ftyp" => "video/quicktime",
-        _ => return Err(invalid(
-            "must be a JPEG, PNG, GIF, MP4 or MOV whose file header matches a supported media type",
-        )),
-    };
-    Ok((path.to_path_buf(), mime_type, size))
-}
-
 /// Finds the chat a recipient names: a chat row id, `chat_identifier`, GUID in
 /// any service or polarity spelling, or `room_name`. A phone number or email
 /// with a direct chat resolves to that chat; without one it is a participant.
@@ -328,23 +327,26 @@ pub fn resolve_target(conn: &Connection, recipient: &str) -> Result<Target, Mess
     Ok(Target::Participant(recipient.to_string()))
 }
 
-fn send_with_messages(script: &str, payload: &str, target: &Target) -> Result<(), String> {
+fn send_with_messages(
+    runner: &mut impl FnMut(&str, &str, &str) -> Result<(), String>,
+    script: &str,
+    payload: &str,
+    target: &Target,
+) -> Result<(), String> {
     let address = match target {
         Target::Chat { guid, .. } => guid.as_str(),
         Target::Participant(handle) => handle.as_str(),
     };
-    match run_osascript(script, payload, address) {
-        Err(error) if error.contains("-1728") => {
-            if let Target::Chat { guid, .. } = target {
-                // Messages.app sometimes lists a group chat with the other polarity.
-                let flipped = flip_polarity(guid);
-                if flipped != *guid {
-                    return run_osascript(script, payload, &flipped);
-                }
+    match (runner(script, payload, address), target) {
+        (Err(error), Target::Chat { guid, .. }) if error.contains("-1728") => {
+            let flipped = flip_polarity(guid);
+            if flipped != *guid {
+                runner(script, payload, &flipped)
+            } else {
+                Err(error)
             }
-            Err(error)
         }
-        result => result,
+        (result, _) => result,
     }
 }
 
@@ -408,19 +410,42 @@ fn write_and_wait(mut child: Child, script: &str, timeout: Duration) -> Result<(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AttachmentImport {
-    None,
-    Pending,
-    Imported,
-    Failed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OutgoingRow {
     row_id: i64,
-    attachment: AttachmentImport,
+    text: Option<String>,
+    has_attachments: bool,
     error: i64,
+    attachments: Vec<ObservedAttachment>,
+    direct_chat: bool,
+}
+
+struct ObservedAttachment {
+    filename: String,
+    mime_type: String,
+    bytes: i64,
+    transfer_state: i64,
+}
+
+impl ObservedAttachment {
+    fn matches(&self, expected: &SentAttachment) -> bool {
+        Path::new(&self.filename)
+            .file_name()
+            .zip(expected.path.file_name())
+            .is_some_and(|(actual, name)| actual.eq_ignore_ascii_case(name))
+            && (self.mime_type.is_empty()
+                || self.mime_type.eq_ignore_ascii_case(expected.mime_type))
+            && (self.bytes <= 0 || self.bytes as u64 == expected.size_bytes)
+    }
+
+    fn state(&self, error: i64) -> LegState {
+        if error != 0 || self.transfer_state == 6 {
+            LegState::Failed
+        } else if self.filename.contains("/Library/Messages/Attachments/") {
+            LegState::Confirmed
+        } else {
+            LegState::Unknown
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -442,44 +467,69 @@ impl LegState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LegOutcomes {
     text: LegState,
     attachment: LegState,
+    row_ids: Vec<i64>,
 }
 
-fn leg_outcomes(rows: &[OutgoingRow], expect_text: bool, expect_attachment: bool) -> LegOutcomes {
-    let text = if !expect_text {
-        LegState::NotRequested
-    } else if rows
+fn unique_leg(
+    requested: bool,
+    mut matches: impl Iterator<Item = (i64, LegState)>,
+    ids: &mut Vec<i64>,
+) -> LegState {
+    if !requested {
+        return LegState::NotRequested;
+    }
+    match (matches.next(), matches.next()) {
+        (Some((id, state)), None) => {
+            ids.push(id);
+            state
+        }
+        _ => LegState::Unknown,
+    }
+}
+
+fn leg_outcomes(
+    rows: &[OutgoingRow],
+    text: Option<&str>,
+    attachment: Option<&SentAttachment>,
+) -> LegOutcomes {
+    let mut ids = Vec::new();
+    let text_matches = rows
         .iter()
-        .any(|row| row.attachment == AttachmentImport::None && row.error == 0)
-    {
-        LegState::Confirmed
-    } else if rows
-        .iter()
-        .any(|row| row.attachment == AttachmentImport::None && row.error != 0)
-    {
-        LegState::Failed
-    } else {
-        LegState::Unknown
-    };
-    let attachment = if !expect_attachment {
-        LegState::NotRequested
-    } else if rows
-        .iter()
-        .any(|row| row.attachment == AttachmentImport::Imported && row.error == 0)
-    {
-        LegState::Confirmed
-    } else if rows
-        .iter()
-        .any(|row| row.attachment == AttachmentImport::Failed)
-    {
-        LegState::Failed
-    } else {
-        LegState::Unknown
-    };
-    LegOutcomes { text, attachment }
+        .filter(|row| {
+            row.text.as_deref().map(str::trim) == text.map(str::trim)
+                && (!row.has_attachments
+                    || attachment.is_some_and(|expected| {
+                        row.attachments.iter().any(|a| a.matches(expected))
+                    }))
+        })
+        .map(|row| {
+            (
+                row.row_id,
+                if row.error == 0 {
+                    LegState::Confirmed
+                } else {
+                    LegState::Failed
+                },
+            )
+        });
+    let text = unique_leg(text.is_some(), text_matches, &mut ids);
+    let attachment_matches = rows.iter().flat_map(|row| {
+        row.attachments
+            .iter()
+            .filter(move |a| attachment.is_some_and(|expected| a.matches(expected)))
+            .map(move |a| (row.row_id, a.state(row.error)))
+    });
+    let attachment = unique_leg(attachment.is_some(), attachment_matches, &mut ids);
+    ids.sort_unstable();
+    ids.dedup();
+    LegOutcomes {
+        text,
+        attachment,
+        row_ids: ids,
+    }
 }
 
 fn mark_unconfirmed(receipt: &mut SendReceipt, partial: bool) {
@@ -496,14 +546,8 @@ fn mark_unconfirmed(receipt: &mut SendReceipt, partial: bool) {
     ));
 }
 
-fn finalize_receipt(
-    receipt: &mut SendReceipt,
-    rows: &[OutgoingRow],
-    expect_text: bool,
-    expect_attachment: bool,
-) {
-    receipt.message_row_ids = rows.iter().map(|row| row.row_id).collect();
-    let outcomes = leg_outcomes(rows, expect_text, expect_attachment);
+fn finalize_receipt(receipt: &mut SendReceipt, outcomes: LegOutcomes) {
+    receipt.message_row_ids = outcomes.row_ids;
     receipt.text_status = outcomes.text.as_status();
     receipt.attachment_status = outcomes.attachment.as_status();
 
@@ -536,82 +580,6 @@ fn finalize_receipt(
     }
 }
 
-fn importable_file_name(path: &Path, mime_type: &str) -> PathBuf {
-    let file_name = PathBuf::from(path.file_name().unwrap_or_default());
-    let ext = file_name
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    match (mime_type, ext.as_str()) {
-        ("image/jpeg", "png") => file_name.with_extension("jpg"),
-        ("image/png", "jpg" | "jpeg") => file_name.with_extension("png"),
-        _ => file_name,
-    }
-}
-
-/// Messages.app imports an attachment asynchronously after `osascript` returns,
-/// and its App Sandbox blocks `/tmp` and `/var/folders/.../T/`. Copy the file
-/// into a private folder under `~/Library/Messages/.proxy-staging` (natively
-/// entitled in `Messages.app` and outside `Attachments/` so Messages copies it
-/// into its own UUID store). Staged folders older than `STAGING_RETENTION` are
-/// swept on subsequent sends, so a folder may remain on disk past 24h if no
-/// later send runs.
-fn stage(path: &Path, mime_type: &str) -> Result<PathBuf, std::io::Error> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "HOME is unset; cannot stage attachment in ~/Library/Messages/.proxy-staging",
-        )
-    })?;
-    let root = home.join("Library").join("Messages").join(".proxy-staging");
-    std::fs::create_dir_all(&root).map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            format!(
-                "Proxy needs Full Disk Access to stage attachments in {}: {error}",
-                root.display()
-            ),
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
-    }
-    if let Ok(entries) = std::fs::read_dir(&root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let is_ours = name.to_string_lossy().starts_with(STAGING_PREFIX);
-            let expired = entry
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .map(|modified| modified.elapsed().unwrap_or_default() > STAGING_RETENTION)
-                .unwrap_or(false);
-            if is_ours && expired {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-    }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let directory = root.join(format!("{STAGING_PREFIX}{}-{stamp}", std::process::id()));
-    std::fs::create_dir(&directory)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let file = directory.join(importable_file_name(path, mime_type));
-    if let Err(error) = std::fs::copy(path, &file) {
-        let _ = std::fs::remove_dir_all(&directory);
-        return Err(error);
-    }
-    Ok(file)
-}
-
 fn latest_message_row_id(conn: &Connection) -> Result<i64, MessagesError> {
     Ok(
         conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |row| {
@@ -627,41 +595,23 @@ fn confirm(
     conn: &Connection,
     target: &Target,
     baseline: i64,
-    expect_text: bool,
-    expect_attachment: bool,
-) -> Result<Vec<OutgoingRow>, MessagesError> {
+    expected_text: Option<&str>,
+    expected_attachment: Option<&SentAttachment>,
+) -> Result<LegOutcomes, MessagesError> {
     let deadline = Instant::now() + CONFIRM_TIMEOUT;
     loop {
-        let rows = outgoing_row_details_since(conn, target, baseline)?;
-        let outcomes = leg_outcomes(&rows, expect_text, expect_attachment);
+        let mut rows = outgoing_row_details_since(conn, target, baseline)?;
+        if matches!(target, Target::Participant(_)) {
+            rows.retain(|row| row.direct_chat);
+        }
+        let outcomes = leg_outcomes(&rows, expected_text, expected_attachment);
         if (outcomes.text != LegState::Unknown && outcomes.attachment != LegState::Unknown)
             || Instant::now() >= deadline
         {
-            return Ok(rows);
+            return Ok(outcomes);
         }
         std::thread::sleep(POLL_INTERVAL);
     }
-}
-
-macro_rules! attachment_import_case {
-    () => {
-        "CASE
-            WHEN COALESCE(m.cache_has_attachments, 0) = 0 THEN 0
-            WHEN COALESCE(m.error, 0) != 0 OR EXISTS (
-                SELECT 1 FROM message_attachment_join maj
-                JOIN attachment a ON a.ROWID = maj.attachment_id
-                WHERE maj.message_id = m.ROWID AND COALESCE(a.transfer_state, 0) = 6
-            ) THEN 3
-            WHEN EXISTS (
-                SELECT 1 FROM message_attachment_join maj
-                JOIN attachment a ON a.ROWID = maj.attachment_id
-                WHERE maj.message_id = m.ROWID
-                  AND COALESCE(a.transfer_state, 0) != 6
-                  AND a.filename LIKE '%/Library/Messages/Attachments/%'
-            ) THEN 2
-            ELSE 1
-        END"
-    };
 }
 
 fn outgoing_row_details_since(
@@ -669,50 +619,54 @@ fn outgoing_row_details_since(
     target: &Target,
     baseline: i64,
 ) -> Result<Vec<OutgoingRow>, MessagesError> {
-    let (sql, value) = match target {
-        Target::Chat { row_id, .. } => (
-            concat!(
-                "SELECT m.ROWID, ",
-                attachment_import_case!(),
-                ", COALESCE(m.error, 0)
-                 FROM message m
-                 JOIN chat_message_join j ON j.message_id = m.ROWID
-                 WHERE m.is_from_me = 1 AND m.ROWID > ?1 AND j.chat_id = ?2
-                 ORDER BY m.ROWID"
-            ),
-            rusqlite::types::Value::Integer(*row_id),
-        ),
-        Target::Participant(handle) => (
-            concat!(
-                "SELECT DISTINCT m.ROWID, ",
-                attachment_import_case!(),
-                ", COALESCE(m.error, 0)
-                 FROM message m
-                 JOIN chat_message_join j ON j.message_id = m.ROWID
-                 JOIN chat_handle_join chj ON chj.chat_id = j.chat_id
-                 JOIN handle h ON h.ROWID = chj.handle_id
-                 WHERE m.is_from_me = 1 AND m.ROWID > ?1 AND LOWER(h.id) = LOWER(?2)
-                 ORDER BY m.ROWID"
-            ),
-            rusqlite::types::Value::Text(handle.clone()),
-        ),
+    let attributed = if super::has_column(conn, "message", "attributedBody") {
+        "m.attributedBody"
+    } else {
+        "NULL"
     };
-    let mut statement = conn.prepare(sql)?;
-    let rows = statement
+    let (scope, direct_chat, value) = match target {
+        Target::Chat {row_id,..} => ("WHERE j.chat_id = ?2", "1", rusqlite::types::Value::Integer(*row_id)),
+        Target::Participant(handle) => (
+            "JOIN chat c ON c.ROWID=j.chat_id JOIN chat_handle_join chj ON chj.chat_id=j.chat_id JOIN handle h ON h.ROWID=chj.handle_id WHERE LOWER(h.id)=LOWER(?2)",
+            "LOWER(c.chat_identifier)=LOWER(?2) AND COALESCE(c.room_name,'')=''",
+            rusqlite::types::Value::Text(handle.clone())),
+    };
+    let sql = format!("SELECT DISTINCT m.ROWID,m.text,{attributed},COALESCE(m.cache_has_attachments,0),COALESCE(m.error,0),({direct_chat})
+        FROM message m JOIN chat_message_join j ON j.message_id=m.ROWID {scope}
+        AND m.is_from_me=1 AND m.ROWID>?1 ORDER BY m.ROWID");
+    let mut statement = conn.prepare_cached(&sql)?;
+    let mut rows = statement
         .query_map(params![baseline, value], |row| {
-            let attachment = match row.get::<_, i64>(1)? {
-                0 => AttachmentImport::None,
-                1 => AttachmentImport::Pending,
-                2 => AttachmentImport::Imported,
-                _ => AttachmentImport::Failed,
-            };
+            let plain: Option<String> = row.get(1)?;
+            let attributed: Option<Vec<u8>> = row.get(2)?;
             Ok(OutgoingRow {
-                row_id: row.get::<_, i64>(0)?,
-                attachment,
-                error: row.get::<_, i64>(2)?,
+                row_id: row.get(0)?,
+                text: plain.filter(|s| !s.is_empty()).or_else(|| {
+                    attributed
+                        .as_deref()
+                        .and_then(super::extract_attributed_body)
+                }),
+                has_attachments: row.get(3)?,
+                error: row.get(4)?,
+                direct_chat: row.get(5)?,
+                attachments: Vec::new(),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    for row in rows.iter_mut().filter(|r| r.has_attachments) {
+        let mut attachments=conn.prepare_cached("SELECT COALESCE(a.filename,''),COALESCE(a.mime_type,''),COALESCE(a.total_bytes,0),COALESCE(a.transfer_state,0)
+            FROM message_attachment_join j JOIN attachment a ON a.ROWID=j.attachment_id WHERE j.message_id=?1")?;
+        row.attachments = attachments
+            .query_map([row.row_id], |r| {
+                Ok(ObservedAttachment {
+                    filename: r.get(0)?,
+                    mime_type: r.get(1)?,
+                    bytes: r.get(2)?,
+                    transfer_state: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+    }
     Ok(rows)
 }
 
@@ -823,19 +777,26 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn attachments_must_be_media_whose_header_matches_the_extension() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("proxy-msg-test-")
+            .tempdir()
+            .unwrap();
         let png = dir.path().join("shot.png");
         std::fs::write(&png, [0x89, b'P', b'N', b'G', 0, 0]).unwrap();
-        assert_eq!(validate_attachment(&png).unwrap().1, "image/png");
+        assert_eq!(
+            validate_attachment(&png).unwrap().receipt.mime_type,
+            "image/png"
+        );
         let fake = dir.path().join("shot.jpg");
         std::fs::write(&fake, b"not a jpeg").unwrap();
         assert!(validate_attachment(&fake).is_err());
         let link = dir.path().join("link.png");
         std::os::unix::fs::symlink(&png, &link).unwrap();
         assert!(validate_attachment(&link).is_err());
-        assert!(validate_attachment(Path::new("relative.png")).is_err());
+        assert!(validate_attachment(std::path::Path::new("relative.png")).is_err());
     }
 
     #[test]
