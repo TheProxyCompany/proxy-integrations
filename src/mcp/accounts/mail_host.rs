@@ -70,6 +70,14 @@ pub fn strip_reply_prefixes(subject: &str) -> &str {
     current
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyIngDispatchOutcome {
+    pub message: ProxyIngMailMessage,
+    pub sent_copy_recorded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_copy_error: Option<String>,
+}
+
 pub struct OutboundMailRequest {
     pub to_addresses: Vec<String>,
     pub cc_addresses: Vec<String>,
@@ -80,6 +88,7 @@ pub struct OutboundMailRequest {
     pub reply_to_id: Option<String>,
     pub thread_id: Option<String>,
     pub in_reply_to: Option<String>,
+    pub references: Option<String>,
     pub is_draft: bool,
 }
 
@@ -118,11 +127,22 @@ pub fn staged_mail_sha256(mail: &StagedOutboundMailMove) -> Result<String, Strin
     Ok(hex::encode(Sha256::digest(encoded)))
 }
 
+#[derive(Clone, Copy)]
+pub enum MailDispatchMode<'a> {
+    Draft,
+    ApprovedMove {
+        move_id: &'a str,
+        payload_sha256: &'a str,
+    },
+    DirectAutonomy,
+}
+
 #[async_trait::async_trait]
 pub trait MailHost: Send + Sync {
     async fn stage_outbound_mail_move(
         self: Arc<Self>,
         request: StagedOutboundMailMove,
+        caller: proxy_node_server::mcp_protocol::ToolCaller,
         agent: Option<String>,
         seat: Option<String>,
     ) -> Result<serde_json::Value, String>;
@@ -135,8 +155,8 @@ pub trait MailHost: Send + Sync {
     async fn dispatch(
         self: Arc<Self>,
         request: OutboundMailRequest,
-        approved_move: Option<(&str, &str)>,
-    ) -> Result<ProxyIngMailMessage, String>;
+        mode: MailDispatchMode<'_>,
+    ) -> Result<ProxyIngDispatchOutcome, String>;
 }
 pub trait Mailbox {
     fn ensure_welcome_proxy_ing_mail(&self) -> Result<(), String>;
