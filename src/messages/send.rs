@@ -23,7 +23,7 @@ const TEXT_TO_CHAT: &str = "on run argv
 tell application \"Messages\" to send (item 1 of argv) to chat id (item 2 of argv)
 end run";
 const TEXT_TO_PARTICIPANT: &str = "on run argv
-tell application \"Messages\" to send (item 1 of argv) to participant (item 2 of argv) of 1st account whose service type is iMessage
+tell application \"Messages\" to send (item 1 of argv) to participant (item 2 of argv) of (1st account whose service type is iMessage)
 end run";
 const FILE_TO_CHAT: &str = "on run argv
 set theFile to (POSIX file (item 1 of argv)) as alias
@@ -31,7 +31,7 @@ tell application \"Messages\" to send theFile to chat id (item 2 of argv)
 end run";
 const FILE_TO_PARTICIPANT: &str = "on run argv
 set theFile to (POSIX file (item 1 of argv)) as alias
-tell application \"Messages\" to send theFile to participant (item 2 of argv) of 1st account whose service type is iMessage
+tell application \"Messages\" to send theFile to participant (item 2 of argv) of (1st account whose service type is iMessage)
 end run";
 
 #[derive(Debug, Clone, Default, Deserialize)]
