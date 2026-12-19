@@ -1,13 +1,21 @@
 //! MCP Registry fetch and mapping helpers.
 
+use std::collections::HashSet;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use reqwest::header::{HeaderValue, RETRY_AFTER};
+use reqwest::{Client, StatusCode};
+use serde::Deserialize;
+
 use crate::IntegrationError;
 
 use super::schema::RegistryEntry;
-use reqwest::Client;
-use serde::Deserialize;
 
-const MCP_REGISTRY_BASE_URL: &str = "https://registry.modelcontextprotocol.io";
-const MCP_REGISTRY_SERVERS_PATH: &str = "/v0.1/servers";
+const MCP_REGISTRY_SERVERS: &str = "https://registry.modelcontextprotocol.io/v0.1/servers";
+const MAX_RETRIES_PER_PAGE: u32 = 5;
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+const MAX_ERROR_BODY_CHARS: usize = 200;
 
 #[derive(Debug, Deserialize)]
 struct RegistryServersResponse {
@@ -79,63 +87,161 @@ struct RegistryPublisherMeta {
     author: Option<String>,
 }
 
-/// Fetch the entire MCP Registry (version=latest), following cursor pagination.
+/// Fetch the registry using a bounded default reqwest client.
+pub async fn fetch_registry_with_default_client() -> Result<Vec<RegistryEntry>, IntegrationError> {
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("Proxy/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| {
+            IntegrationError::Other(format!("Failed to build MCP Registry client: {e}"))
+        })?;
+    fetch_registry(&client).await
+}
+
+/// Fetch the latest registry entries, following each distinct cursor once.
 pub async fn fetch_registry(client: &Client) -> Result<Vec<RegistryEntry>, IntegrationError> {
-    let endpoint = format!("{MCP_REGISTRY_BASE_URL}{MCP_REGISTRY_SERVERS_PATH}");
     let mut cursor: Option<String> = None;
+    let mut seen_cursors: HashSet<String> = HashSet::new();
     let mut entries = Vec::new();
 
     loop {
-        let request = if let Some(cursor_value) = cursor.as_deref() {
-            client
-                .get(&endpoint)
-                .query(&[("version", "latest"), ("cursor", cursor_value)])
-        } else {
-            client.get(&endpoint).query(&[("version", "latest")])
-        };
-
-        let response = request
-            .send()
-            .await
-            .map_err(|e| IntegrationError::Other(format!("MCP Registry request failed: {}", e)))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(IntegrationError::Other(format!(
-                "MCP Registry returned {}: {}",
-                status, body
-            )));
+        let page = fetch_registry_page(client, cursor.as_deref()).await?;
+        for server in page.servers {
+            entries.push(map_registry_entry(server)?);
         }
 
-        let page: RegistryServersResponse = response.json().await.map_err(|e| {
-            IntegrationError::Other(format!("Failed to parse MCP Registry response: {}", e))
-        })?;
-
-        entries.extend(
-            page.servers
-                .into_iter()
-                .map(map_registry_entry)
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-
-        cursor = page
+        let next_cursor = page
             .metadata
             .and_then(|metadata| metadata.next_cursor)
             .filter(|value| !value.trim().is_empty());
 
-        if cursor.is_none() {
-            break;
+        match next_cursor {
+            Some(next) if seen_cursors.insert(next.clone()) => {
+                cursor = Some(next);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Some(repeated) => {
+                return Err(IntegrationError::Other(format!(
+                    "MCP Registry pagination repeated cursor: {repeated}"
+                )));
+            }
+            None => break,
         }
     }
 
     Ok(entries)
 }
 
-/// Fetch the registry using a default reqwest client.
-pub async fn fetch_registry_with_default_client() -> Result<Vec<RegistryEntry>, IntegrationError> {
-    let client = Client::new();
-    fetch_registry(&client).await
+async fn fetch_registry_page(
+    client: &Client,
+    cursor: Option<&str>,
+) -> Result<RegistryServersResponse, IntegrationError> {
+    let mut url = reqwest::Url::parse(MCP_REGISTRY_SERVERS).expect("valid registry URL");
+    url.query_pairs_mut()
+        .append_pair("version", "latest")
+        .append_pair("limit", "100");
+    if let Some(cursor) = cursor {
+        url.query_pairs_mut().append_pair("cursor", cursor);
+    }
+
+    let mut attempt = 0;
+    loop {
+        let retry_after = match client.get(url.clone()).send().await {
+            Ok(response) if response.status().is_success() => match response.bytes().await {
+                Ok(body) => {
+                    return serde_json::from_slice(&body).map_err(|error| {
+                        IntegrationError::Other(format!(
+                            "Failed to parse MCP Registry response: {error}"
+                        ))
+                    });
+                }
+                Err(error) if attempt < MAX_RETRIES_PER_PAGE => {
+                    tracing::debug!(%error, attempt, "Retrying MCP Registry page body read");
+                    None
+                }
+                Err(error) => {
+                    return Err(IntegrationError::Other(format!(
+                        "MCP Registry page body failed: {error}"
+                    )));
+                }
+            },
+            Ok(response) => {
+                let status = response.status();
+                if attempt == MAX_RETRIES_PER_PAGE || !is_retryable_status(status) {
+                    let body = response.text().await.unwrap_or_default();
+                    let summary = summarize_error_body(&body);
+                    let mut message = format!("MCP Registry returned {status}");
+                    if !summary.is_empty() {
+                        message.push_str(": ");
+                        message.push_str(&summary);
+                    }
+                    return Err(IntegrationError::Other(message));
+                }
+                let delay = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(parse_retry_after);
+                tracing::debug!(%status, attempt, "Retrying MCP Registry page");
+                delay
+            }
+            Err(error)
+                if attempt < MAX_RETRIES_PER_PAGE && is_retryable_transport_error(&error) =>
+            {
+                tracing::debug!(%error, attempt, "Retrying MCP Registry page");
+                None
+            }
+            Err(error) => {
+                return Err(IntegrationError::Other(format!(
+                    "MCP Registry page failed: {error}"
+                )));
+            }
+        };
+
+        let delay = retry_after
+            .filter(|delay| !delay.is_zero())
+            .unwrap_or_else(|| {
+                1u64.checked_shl(attempt)
+                    .map_or(MAX_RETRY_DELAY, Duration::from_secs)
+            })
+            .min(MAX_RETRY_DELAY);
+        tokio::time::sleep(delay).await;
+        attempt += 1;
+    }
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status.is_server_error()
+}
+
+fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect() || err.is_request()
+}
+
+fn parse_retry_after(header: &HeaderValue) -> Option<Duration> {
+    let raw = header.to_str().ok()?.trim();
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    DateTime::parse_from_rfc2822(raw)
+        .ok()?
+        .signed_duration_since(Utc::now())
+        .to_std()
+        .ok()
+}
+
+fn summarize_error_body(body: &str) -> String {
+    let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let truncated: String = chars.by_ref().take(MAX_ERROR_BODY_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
 }
 
 fn map_registry_entry(envelope: RegistryServerEnvelope) -> Result<RegistryEntry, IntegrationError> {
