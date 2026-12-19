@@ -90,6 +90,7 @@ fn def() -> &'static ToolDef {
                     "description": "Modifier keys held during the right-click: cmd/shift/option/ctrl. Pixel path only."
                 },
                 "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema(),
+                "capture_id": {"type":"string"},
                 "capture_after": super::click::settle::capture_after_schema()
             },
             "additionalProperties": false
@@ -109,6 +110,13 @@ impl Tool for RightClickTool {
 
     async fn invoke(&self, mut args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+
+        if args.get("capture_id").is_some() {
+            args["button"] = "right".into();
+            return super::click::ClickTool::new(self.state.clone())
+                .invoke(args)
+                .await;
+        }
 
         if let Err(refusal) = super::click::target_helpers::resolve_normalized_xy_args(
             "right_click",

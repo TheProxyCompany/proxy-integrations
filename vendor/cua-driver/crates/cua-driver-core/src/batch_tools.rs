@@ -51,6 +51,7 @@ pub const MAX_DELAY_MS: u64 = 2_000;
 const DEFAULT_OBSERVE_MAX_ELEMENTS: usize = crate::window_state_view::DEFAULT_MAX_ELEMENTS;
 /// Step tool names models reach for that mean a batchable tool.
 const TOOL_ALIASES: &[(&str, &str)] = &[
+    ("left_click", "click"),
     ("press", "press_key"),
     ("key", "press_key"),
     ("keypress", "press_key"),
@@ -1049,6 +1050,8 @@ async fn run_step(
         } else if let Some(w) = last_window.as_ref() {
             let object = args.as_object_mut().expect("object");
             let wants_inherited_window = object.contains_key("match_label")
+                || object.get("target").is_some_and(Value::is_string)
+                || object.contains_key("coordinate")
                 || object.contains_key("match_role")
                 || ((object.contains_key("x")
                     || object.contains_key("y")
@@ -1077,7 +1080,7 @@ async fn run_step(
 
         let mut result = registry.invoke(tool, args.clone()).await;
         let mut refound_note = None;
-        if result.is_error == Some(true) && tool == "click" {
+        if result.is_error == Some(true) && matches!(tool, "click" | "left_click") {
             if let Some((menu_args, note)) = menu_bar_route(&args, &result) {
                 report["refound"] = json!(note);
                 result = registry.invoke("invoke_menu", menu_args).await;
@@ -1111,9 +1114,11 @@ async fn run_step(
             ));
         }
         let ok = result.is_error != Some(true);
-        let suspected_noop_click = ok
-            && matches!(tool, "click" | "double_click" | "right_click")
-            && result
+        let suspected_noop_click =
+            ok && matches!(
+                tool,
+                "click" | "left_click" | "double_click" | "right_click"
+            ) && result
                 .structured_content
                 .as_ref()
                 .and_then(|v| v.get("effect"))
@@ -1296,7 +1301,7 @@ fn needs_lookup(spec: &WindowSpec, args: &Value, tool: &str, registry: &ToolRegi
 
 fn accepts(registry: &ToolRegistry, tool: &str, field: &str) -> bool {
     registry
-        .get_def(tool)
+        .get_def(crate::grounding::native_tool(tool))
         .and_then(|def| def.input_schema.get("properties"))
         .and_then(|properties| properties.get(field))
         .is_some()
@@ -1797,6 +1802,7 @@ fn parse_action(
     session: Option<&str>,
     inherits_window: bool,
 ) -> Result<Action, PlanError> {
+    let left_click = name == "left_click" && crate::grounding::LOCATOR.try_with(|_| ()).is_ok();
     let mut args = match raw_args {
         None | Some(Value::Null) => Value::Object(Map::new()),
         Some(value @ Value::Object(_)) => value.clone(),
@@ -1905,6 +1911,7 @@ fn parse_action(
             object.insert("element_token".into(), json!("s00000001:1"));
         }
     }
+    let tool = if left_click { "left_click" } else { tool };
     validate_against_schema(registry, tool, &probe)
         .map_err(|message| PlanError::step(index, format!("{tool}: {message}")))?;
     Ok(Action {
@@ -2068,9 +2075,25 @@ fn validate_against_schema(
     args: &Value,
 ) -> Result<(), String> {
     let def = registry
-        .get_def(tool)
+        .get_def(crate::grounding::native_tool(tool))
         .ok_or_else(|| format!("tool `{tool}` is not available on this platform"))?;
-    let schema = crate::tool::advertised_runtime_input_schema(&def.name, &def.input_schema);
+    let mut schema = crate::tool::advertised_runtime_input_schema(&def.name, &def.input_schema);
+    if crate::grounding::pointer_tool(tool) && crate::grounding::LOCATOR.try_with(|_| ()).is_ok() {
+        crate::grounding::parse_grounding_selector(tool, args).map_err(|refusal| {
+            let detail = bounded_message(&refusal);
+            if detail.is_empty() {
+                "invalid grounding selector".to_owned()
+            } else {
+                format!("invalid arguments: {detail}")
+            }
+        })?;
+        let grounded = crate::grounding::pointer_schema(tool, schema.clone());
+        schema = if tool == "left_click" {
+            grounded
+        } else {
+            serde_json::json!({"anyOf":[schema, grounded]})
+        };
+    }
     let validator = jsonschema::validator_for(&schema)
         .map_err(|error| format!("input schema is unusable: {error}"))?;
     validator.validate(args).map_err(|error| {

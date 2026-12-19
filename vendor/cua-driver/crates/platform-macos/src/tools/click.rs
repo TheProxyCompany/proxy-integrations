@@ -995,6 +995,7 @@ impl Tool for ClickTool {
             // not the shared "default" one (which would light the wrong cursor
             // and stomp default for a non-default session).
             let ck = cursor_key.clone();
+            let observed_element = element_guard.clone();
             let selection_modifiers = modifiers.clone();
             let result = focus_guard::with_focus_suppressed(
                 if foreground { None } else { Some(pid) },
@@ -1108,7 +1109,9 @@ impl Tool for ClickTool {
                     let verified_any =
                         selection_verified || diff_confirmed.is_some() || changes.needs_restore();
                     if action == "press" {
-                        let is_zero_delta = !verified_any && (suspected_noop || wait_post_click);
+                        let is_zero_delta = !verified_any
+                            && (suspected_noop || wait_post_click)
+                            && !noop_guard::opaque(observed_element.as_ptr());
                         noop_guard::record_outcome(
                             &noop_session,
                             noop_action,
@@ -1280,43 +1283,52 @@ impl Tool for ClickTool {
             // win_local_x/y: window-local logical-pixel coords used when the
             // Chromium recipe falls back to public PID posting. Its SkyLight
             // route uses the translated screen coordinates instead.
-            let (screen_x, screen_y, win_local_x, win_local_y) = if let Some(wid) = window_id {
-                match super::px_frame::resolve_or_refuse(wid).await {
-                    Ok(frame) => {
-                        let (sx, sy, lx, ly) = frame.to_screen(cx, cy);
-                        let outside_frame = lx < 0.0
-                            || ly < 0.0
-                            || lx > frame.bounds.width
-                            || ly > frame.bounds.height;
-                        if !delivery_mode.is_foreground() && outside_frame {
-                            let in_popup = {
-                                let bounds_c = frame.bounds.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    target_helpers::screen_point_in_owned_transient_popup(
-                                        pid, wid, &bounds_c, sx, sy,
-                                    )
-                                })
-                                .await
-                                .unwrap_or(false)
-                            };
-                            if !in_popup {
-                                return ToolResult::error(format!(
+            let (screen_x, screen_y, win_local_x, win_local_y, parked) =
+                if let Some(wid) = window_id {
+                    match super::px_frame::resolve_or_refuse(wid).await {
+                        Ok(frame) => {
+                            let (sx, sy, lx, ly) = frame.to_screen(cx, cy);
+                            let outside_frame = lx < 0.0
+                                || ly < 0.0
+                                || lx > frame.bounds.width
+                                || ly > frame.bounds.height;
+                            if !delivery_mode.is_foreground() && outside_frame {
+                                let in_popup = {
+                                    let bounds_c = frame.bounds.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        target_helpers::screen_point_in_owned_transient_popup(
+                                            pid, wid, &bounds_c, sx, sy,
+                                        )
+                                    })
+                                    .await
+                                    .unwrap_or(false)
+                                };
+                                if !in_popup {
+                                    return ToolResult::error(format!(
                                     "click: window-local point ({lx:.1}, {ly:.1}) pt lies outside \
                                      window {wid}'s {:.0}×{:.0} pt frame; background delivery \
                                      refused. Re-read coordinates from a fresh get_window_state \
                                      screenshot.",
                                     frame.bounds.width, frame.bounds.height
                                 ));
+                                }
                             }
+                            let parked = if !outside_frame || !delivery_mode.is_foreground() {
+                                match frame.parked(pid, wid, [cx, cy]).await {
+                                    Ok(parked) => Some(parked),
+                                    Err(refusal) => return refusal,
+                                }
+                            } else {
+                                None
+                            };
+                            (sx, sy, lx, ly, parked)
                         }
-                        (sx, sy, lx, ly)
+                        Err(refusal) => return refusal,
                     }
-                    Err(refusal) => return refusal,
-                }
-            } else {
-                // No window_id → treat x,y as screen coordinates (legacy behaviour).
-                (cx, cy, cx, cy)
-            };
+                } else {
+                    // No window_id → treat x,y as screen coordinates (legacy behaviour).
+                    (cx, cy, cx, cy, None)
+                };
 
             let noop_session = noop_guard::session_bucket(&args);
             let noop_action = if button_str == "right" {
@@ -1406,10 +1418,14 @@ impl Tool for ClickTool {
                 }
             }
             crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), screen_x, screen_y).await;
+            if let Err(refusal) = super::px_frame::recheck_grounded_point(screen_x, screen_y).await
+            {
+                return refusal;
+            }
             // Keep the registry in sync with the overlay (see AX path above).
             self.state
                 .cursor_registry
-                .update_position(&cursor_key, screen_x, screen_y);
+                .park(&cursor_key, screen_x, screen_y, parked);
             self.state
                 .cursor_registry
                 .note_press(&cursor_key, screen_x, screen_y);
@@ -1514,7 +1530,8 @@ impl Tool for ClickTool {
                                 &noop_session,
                                 noop_action,
                                 &noop_cell,
-                                diff_detail.is_none(),
+                                diff_detail.is_none()
+                                    && !noop_guard::opaque_at(pid, screen_x, screen_y),
                                 "zero AX delta after PX hit-test click",
                             );
                         }
@@ -1799,7 +1816,7 @@ impl Tool for ClickTool {
                             &noop_session,
                             noop_action,
                             &noop_cell,
-                            !confirmed_any,
+                            !confirmed_any && !noop_guard::opaque_at(pid, screen_x, screen_y),
                             "zero AX/window delta after pixel click",
                         );
                     }

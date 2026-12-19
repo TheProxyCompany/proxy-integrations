@@ -532,7 +532,10 @@ fn click_at_xy_inner(
     let (x, y) = screen;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    if !matches!(post_mode, MousePostMode::PublicOnly | MousePostMode::HidOnly) {
+    if !matches!(
+        post_mode,
+        MousePostMode::PublicOnly | MousePostMode::HidOnly
+    ) {
         let _ = prepare_and_resolve_background_bounds(pid, wid);
     }
 
@@ -1892,6 +1895,37 @@ fn post_mouse_event_with_mode(
 /// default Rust pixel path had dropped. Click-state 0 / no button (move events
 /// carry no button); window-routing fields still stamped so the move reaches the
 /// right backgrounded window.
+pub(crate) fn hover_window(
+    pid: i32,
+    wid: u32,
+    screen: (f64, f64),
+    local: (f64, f64),
+) -> anyhow::Result<&'static str> {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|_| anyhow::anyhow!("No pointer event source"))?;
+    anyhow::ensure!(
+        prepare_and_resolve_background_bounds(pid, Some(wid)).is_some(),
+        "The target window closed"
+    );
+    anyhow::ensure!(
+        post_mouse_moved_primer(
+            pid,
+            &source,
+            CGPoint::new(screen.0, screen.1),
+            Some(local),
+            Some(wid),
+            Some(0),
+            MousePostMode::SkyLightPreferred,
+        ),
+        "Could not create hover event"
+    );
+    Ok(if skylight_available() {
+        "skylight"
+    } else {
+        "public_pid"
+    })
+}
+
 fn post_mouse_moved_primer(
     pid: i32,
     source: &CGEventSource,
@@ -1900,7 +1934,7 @@ fn post_mouse_moved_primer(
     wid: Option<u32>,
     click_group_id: Option<i64>,
     mode: MousePostMode,
-) {
+) -> bool {
     let subtype = pointer_event_subtype_for_pid(pid);
     post_mouse_moved_primer_with_subtype(
         pid,
@@ -1911,7 +1945,7 @@ fn post_mouse_moved_primer(
         click_group_id,
         subtype,
         mode,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1924,7 +1958,7 @@ fn post_mouse_moved_primer_with_subtype(
     click_group_id: Option<i64>,
     subtype: i64,
     mode: MousePostMode,
-) {
+) -> bool {
     if let Ok(mv) = CGEvent::new_mouse_event(
         source.clone(),
         CGEventType::MouseMoved,
@@ -1942,6 +1976,9 @@ fn post_mouse_moved_primer_with_subtype(
             subtype,
             mode,
         );
+        true
+    } else {
+        false
     }
 }
 
@@ -2361,19 +2398,45 @@ mod tests {
         );
     }
 
-    #[test]
-    fn capture_bound_background_route_preserves_nonzero_origin_hit() {
-        let frame = crate::tools::px_frame::WindowPxFrame {
-            bounds: crate::windows::WindowBounds {
-                x: 170.0,
-                y: 194.0,
-                width: 760.0,
-                height: 460.0,
-            },
+    #[tokio::test]
+    async fn capture_bound_background_route_preserves_nonzero_origin_hit() {
+        use cua_driver_core::grounding::{CursorPoint, GroundingFrame, ACTION_FRAME};
+        let captured = GroundingFrame {
+            pid: 17,
+            window_id: 42,
+            bounds: [170.0, 194.0, 760.0, 460.0],
+            native: [1520, 920],
+            canvas: [1520, 920],
             scale: 2.0,
         };
+        let frame = ACTION_FRAME
+            .scope(captured, crate::tools::px_frame::resolve_or_refuse(42))
+            .await
+            .unwrap();
         let capture_local = (394.0, 310.0);
         let admitted_native = (capture_local.0 * frame.scale, capture_local.1 * frame.scale);
+        let parked = ACTION_FRAME
+            .scope(
+                captured,
+                frame.parked(17, 42, [admitted_native.0, admitted_native.1]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            CursorPoint::Parked(parked).pixels(captured).unwrap(),
+            [788.0, 620.0]
+        );
+        assert_eq!(
+            CursorPoint::Parked(parked)
+                .pixels(GroundingFrame {
+                    canvas: [1520, 918],
+                    ..captured
+                })
+                .unwrap_err()
+                .structured_content
+                .unwrap()["code"],
+            "cursor_frame_changed"
+        );
         let (screen_x, screen_y, local_x, local_y) =
             frame.to_screen(admitted_native.0, admitted_native.1);
         assert_eq!((screen_x, screen_y), (564.0, 504.0));

@@ -696,16 +696,19 @@ impl CaptureRegistry {
         })
     }
 
-    pub fn store(&self, registration: CaptureRegistration) -> Result<CaptureId, CaptureStoreError> {
-        registration.target.validate()?;
-        if registration.png_bytes.len() > self.config.max_total_bytes {
+    fn bounded_image_decoder<'image>(
+        &self,
+        png: &'image [u8],
+        dimensions: EncodedScreenshotDimensions,
+    ) -> Result<impl ImageDecoder + 'image, CaptureStoreError> {
+        if png.len() > self.config.max_total_bytes {
             return Err(CaptureStoreError::CaptureTooLarge);
         }
         let mut limits = Limits::default();
         limits.max_image_width = Some(self.config.max_encoded_width);
         limits.max_image_height = Some(self.config.max_encoded_height);
         limits.max_alloc = Some(self.config.max_decoded_bytes);
-        let mut reader = image::ImageReader::new(Cursor::new(&registration.png_bytes))
+        let mut reader = image::ImageReader::new(Cursor::new(png))
             .with_guessed_format()
             .map_err(|_| CaptureStoreError::InvalidPng)?;
         match reader.format() {
@@ -720,17 +723,19 @@ impl CaptureRegistry {
         {
             return Err(CaptureStoreError::PngDecodeLimitExceeded);
         }
-        if decoded_dimensions
-            != (
-                registration.encoded_dimensions.width,
-                registration.encoded_dimensions.height,
-            )
-        {
+        if decoded_dimensions != (dimensions.width, dimensions.height) {
             return Err(CaptureStoreError::InvalidEncodedDimensions);
         }
         if decoder.total_bytes() > self.config.max_decoded_bytes {
             return Err(CaptureStoreError::PngDecodeLimitExceeded);
         }
+        Ok(decoder)
+    }
+
+    pub fn store(&self, registration: CaptureRegistration) -> Result<CaptureId, CaptureStoreError> {
+        registration.target.validate()?;
+        let decoder =
+            self.bounded_image_decoder(&registration.png_bytes, registration.encoded_dimensions)?;
         registration
             .screenshot_to_action
             .validate_extent(registration.encoded_dimensions)?;
@@ -1159,6 +1164,16 @@ impl CaptureService {
             .filter(|value| !value.trim().is_empty())
             .ok_or(CaptureStoreError::InvalidBinding)?;
         self.current_binding(Arc::<str>::from(session_id))
+    }
+
+    pub fn validate_observation(
+        &self,
+        png: &[u8],
+        dimensions: EncodedScreenshotDimensions,
+    ) -> Result<(), CaptureStoreError> {
+        self.registry
+            .bounded_image_decoder(png, dimensions)
+            .map(drop)
     }
 
     pub fn publish(&self, publication: CapturePublication) -> Result<CaptureId, CaptureStoreError> {

@@ -12,6 +12,7 @@ use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::ax::bindings::{
     copy_children, copy_string_attr, element_at_screen_position, element_screen_rect,
@@ -23,7 +24,7 @@ const STRIKE_LIMIT: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct NoopKey {
-    session_id: String,
+    session: SessionDelivery,
     action_kind: String,
     target_cell: String,
 }
@@ -32,11 +33,10 @@ struct NoopKey {
 struct NoopEntry {
     strikes: u8,
     last_detail: String,
-    updated_seq: u64,
+    updated_at: Instant,
 }
 
 struct NoopStore {
-    seq: u64,
     entries: HashMap<NoopKey, NoopEntry>,
 }
 
@@ -45,14 +45,59 @@ static STORE: OnceLock<Mutex<NoopStore>> = OnceLock::new();
 fn store() -> &'static Mutex<NoopStore> {
     STORE.get_or_init(|| {
         Mutex::new(NoopStore {
-            seq: 0,
             entries: HashMap::new(),
         })
     })
 }
 
-pub fn session_bucket(args: &Value) -> String {
-    cua_driver_core::tool_args::resolve_session_key(args)
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SessionDelivery {
+    id: String,
+    foreground: bool,
+}
+
+pub fn session_bucket(args: &Value) -> SessionDelivery {
+    SessionDelivery {
+        id: super::super::cursor_tools::resolve_cursor_key(args),
+        foreground: args["delivery_mode"].as_str() == Some("foreground"),
+    }
+}
+
+pub fn clear_pixels(args: &Value) {
+    let session = session_bucket(args);
+    store()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .entries
+        .retain(|key, _| key.session.id != session.id || !key.target_cell.starts_with("px:"));
+}
+
+pub fn opaque(element: usize) -> bool {
+    unsafe {
+        let element = element as crate::ax::bindings::AXUIElementRef;
+        if !matches!(
+            copy_string_attr(element, "AXRole").as_deref(),
+            Some("AXScrollArea" | "AXWebArea" | "AXUnknown")
+        ) {
+            return false;
+        }
+        let children = copy_children(element);
+        let empty = children.is_empty();
+        for child in children {
+            CFRelease(child as CFTypeRef);
+        }
+        empty
+    }
+}
+
+pub fn opaque_at(pid: i32, x: f64, y: f64) -> bool {
+    unsafe {
+        element_at_screen_position(pid, x, y).is_some_and(|element| {
+            let empty = opaque(element as usize);
+            CFRelease(element as CFTypeRef);
+            empty
+        })
+    }
 }
 
 pub fn target_cell_from_element(pid: i32, window_id: Option<u32>, element_index: usize) -> String {
@@ -154,7 +199,10 @@ pub fn describe_hit_target_and_escalation(
         let rung = if matches!(role.as_str(), "AXPopUpButton" | "AXComboBox" | "AXSlider") {
             "set_value"
         } else if element_ptr.is_none()
-            && !matches!(role.as_str(), "AXUnknown" | "AXWindow" | "AXGroup")
+            && !matches!(
+                role.as_str(),
+                "AXUnknown" | "AXWindow" | "AXGroup" | "AXScrollArea" | "AXWebArea"
+            )
         {
             "element_token"
         } else if screen_point.is_some() {
@@ -170,7 +218,7 @@ pub fn describe_hit_target_and_escalation(
 /// 2 consecutive zero-delta strikes, immediately return a hard `repeated_noop_blocked`
 /// refusal `ToolResult`.
 pub fn check_circuit_breaker(
-    session_id: &str,
+    session: &SessionDelivery,
     action_kind: &str,
     target_cell: &str,
     pid: Option<i32>,
@@ -179,7 +227,7 @@ pub fn check_circuit_breaker(
     screen_point: Option<(f64, f64)>,
 ) -> Option<ToolResult> {
     let key = NoopKey {
-        session_id: session_id.to_owned(),
+        session: session.clone(),
         action_kind: action_kind.to_owned(),
         target_cell: target_cell.to_owned(),
     };
@@ -188,7 +236,9 @@ pub fn check_circuit_breaker(
         guard
             .entries
             .get(&key)
-            .filter(|e| e.strikes >= STRIKE_LIMIT)
+            .filter(|e| {
+                e.strikes >= STRIKE_LIMIT && e.updated_at.elapsed() < Duration::from_secs(30)
+            })
             .map(|e| (e.strikes, e.last_detail.clone()))
     }?;
 
@@ -199,8 +249,7 @@ pub fn check_circuit_breaker(
         "{action_kind} blocked by 2-strike no-op circuit-breaker (`repeated_noop_blocked`): \
          {strikes} consecutive zero-delta calls on `{target_cell}` ({last_detail}). \
          Hit-tested target: {hit_desc}. Escalate instead of repeating the same call: \
-         recommended rung `{escalation_rung}` (use `element_token` / `match_label`, `set_value` \
-         for popups/sliders, `zoom` to inspect exact pixels, or `delivery_mode:\"foreground\"`)."
+         recommended rung `{escalation_rung}`."
     );
     Some(
         ToolResult::error(message).with_structured(serde_json::json!({
@@ -222,17 +271,16 @@ pub fn check_circuit_breaker(
 /// - `zero_delta == true`: increments consecutive strike count.
 /// - `zero_delta == false`: resets consecutive strike count (and clears any prior strike on this target).
 pub fn record_outcome(
-    session_id: &str,
+    session: &SessionDelivery,
     action_kind: &str,
     target_cell: &str,
     zero_delta: bool,
     detail: impl Into<String>,
 ) {
     let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
-    guard.seq = guard.seq.wrapping_add(1);
-    let seq = guard.seq;
+    let now = Instant::now();
     let key = NoopKey {
-        session_id: session_id.to_owned(),
+        session: session.clone(),
         action_kind: action_kind.to_owned(),
         target_cell: target_cell.to_owned(),
     };
@@ -246,7 +294,7 @@ pub fn record_outcome(
         if let Some(oldest_key) = guard
             .entries
             .iter()
-            .min_by_key(|(_, v)| v.updated_seq)
+            .min_by_key(|(_, v)| v.updated_at)
             .map(|(k, _)| k.clone())
         {
             guard.entries.remove(&oldest_key);
@@ -256,9 +304,13 @@ pub fn record_outcome(
     let detail_str = detail.into();
     match guard.entries.get_mut(&key) {
         Some(entry) => {
-            entry.strikes = entry.strikes.saturating_add(1);
+            entry.strikes = if now.duration_since(entry.updated_at) < Duration::from_secs(30) {
+                entry.strikes.saturating_add(1)
+            } else {
+                1
+            };
             entry.last_detail = detail_str;
-            entry.updated_seq = seq;
+            entry.updated_at = now;
         }
         None => {
             guard.entries.insert(
@@ -266,7 +318,7 @@ pub fn record_outcome(
                 NoopEntry {
                     strikes: 1,
                     last_detail: detail_str,
-                    updated_seq: seq,
+                    updated_at: now,
                 },
             );
         }

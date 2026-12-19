@@ -1541,6 +1541,120 @@ impl ToolRegistry {
         self.invoke_in_process(name, args, true).await
     }
 
+    async fn clear_parked_cursor_for_args(&self, args: &Value) {
+        if let Some(tool) = self.tools.get("get_agent_cursor_state") {
+            let mut clear_args = serde_json::json!({});
+            if let Some(session) = args.get("_session_id") {
+                clear_args["_session_id"] = session.clone();
+            }
+            if let Some(session) = args.get("session") {
+                clear_args["session"] = session.clone();
+            }
+            let _ = crate::grounding::CLEAR_PARKED
+                .scope(true, tool.invoke(clear_args))
+                .await;
+        }
+    }
+
+    /// Check that an already-resolved grounded `(pid, window_id)` target is
+    /// authorized for the active dispatch before returning target-specific
+    /// refusals, capturing screenshots, or invoking vision.
+    pub async fn authorize_grounding_target(&self, pid: i32, window_id: u32) -> Result<(), ToolResult> {
+        let Ok(context) = DISPATCH_AUTHORIZATION_CONTEXT.try_with(Arc::clone) else {
+            return Err(permission_denied_result(
+                "grounding target check requires an active dispatch authorization context".to_owned(),
+            ));
+        };
+        if let Ok(seed) = crate::grounding::GROUNDING_AUTH.try_with(Clone::clone) {
+            let mut resolved_args = seed.public_args;
+            if let Some(object) = resolved_args.as_object_mut() {
+                object.insert("pid".to_owned(), serde_json::json!(pid));
+                object.insert("window_id".to_owned(), serde_json::json!(window_id));
+            }
+            if let Err(error) = crate::authorization::authorize_tool_call_with_context(
+                &seed.permission_name,
+                &resolved_args,
+                context.as_ref(),
+            ) {
+                return Err(permission_denied_result(error.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Run a read-only grounding helper (`get_agent_cursor_state` or
+    /// `get_window_state`) inside an active authorized dispatch without
+    /// requiring the caller's session manifest/policy to separately grant the
+    /// helper name or recording a phantom helper step.
+    pub async fn invoke_grounding_helper(&self, name: &str, mut args: Value) -> ToolResult {
+        if !matches!(name, "get_agent_cursor_state" | "get_window_state") {
+            return ToolResult::error(format!("Unsupported grounding helper: {name}"));
+        }
+        let Ok(context) = DISPATCH_AUTHORIZATION_CONTEXT.try_with(Arc::clone) else {
+            return permission_denied_result(
+                "grounding helpers require an active dispatch authorization context".to_owned(),
+            );
+        };
+        let mut evidence = DISPATCH_TRUSTED_INVOCATION_EVIDENCE
+            .try_with(Clone::clone)
+            .unwrap_or_default();
+        evidence.native_window_pixels = false;
+        crate::tool_args::sanitize_reserved_args(&mut args);
+        if let Some(bound_session) = context.public_session() {
+            let Some(arguments) = args.as_object_mut() else {
+                return permission_denied_result(
+                    "session-bound nested actions require an object argument".to_owned(),
+                );
+            };
+            if arguments
+                .get("session")
+                .and_then(Value::as_str)
+                .is_some_and(|session| session != bound_session)
+            {
+                return permission_denied_result(
+                    "nested action session does not match the bound authorization context"
+                        .to_owned(),
+                );
+            }
+            arguments.insert(
+                "session".to_owned(),
+                Value::String(bound_session.to_owned()),
+            );
+        }
+        let Some(tool) = self.tools.get(name) else {
+            return ToolResult::error(format!("Unknown tool: {name}"));
+        };
+        if name == "get_window_state" {
+            if let (Some(pid), Some(wid)) = (
+                args.get("pid").and_then(Value::as_i64).and_then(|p| i32::try_from(p).ok()),
+                args.get("window_id").and_then(Value::as_u64).and_then(|w| u32::try_from(w).ok()),
+            ) {
+                if let Err(refusal) = self.authorize_grounding_target(pid, wid).await {
+                    return refusal;
+                }
+            }
+            let public_args = args.clone();
+            namespace_runtime_args(&mut args, context.as_ref(), &evidence);
+            let runtime_session = args.get("_session_id").and_then(Value::as_str);
+            if let Err(error) = self
+                .authorize_private_observation(
+                    tool.as_ref(),
+                    "get_window_state",
+                    &public_args,
+                    context.as_ref(),
+                    runtime_session,
+                    "private_observation",
+                )
+                .await
+            {
+                return protected_consent_refusal(error);
+            }
+            return tool.invoke(args).await;
+        }
+        namespace_runtime_args(&mut args, context.as_ref(), &evidence);
+        tool.invoke(args).await
+    }
+
     async fn invoke_in_process(
         &self,
         name: &str,
@@ -1711,6 +1825,104 @@ impl ToolRegistry {
         result
     }
 
+    /// Check whether clearing the parked cursor on a malformed `move_cursor`
+    /// call is authorized for this session/window without mutating state.
+    async fn authorize_move_cursor_park_clear(
+        &self,
+        raw_args: &Value,
+        context: &crate::session_authorization::EffectiveAuthorizationContext,
+        evidence: &TrustedInvocationEvidence,
+    ) -> Option<Value> {
+        let mut check_args = serde_json::json!({});
+        if let Some(object) = raw_args.as_object() {
+            if let Some(pid) = object.get("pid").filter(|v| v.as_i64().is_some_and(|p| p > 0)) {
+                check_args["pid"] = pid.clone();
+            }
+            if let Some(wid) = object
+                .get("window_id")
+                .filter(|v| v.as_u64().is_some_and(|w| w > 0))
+            {
+                check_args["window_id"] = wid.clone();
+            }
+            if let Some(session) = object.get("session").filter(|v| v.is_string()) {
+                check_args["session"] = session.clone();
+            }
+        }
+        crate::authorization::authorize_tool_admission_with_context(
+            "move_cursor",
+            &check_args,
+            context,
+        )
+        .ok()?;
+        let mut runtime_args = check_args.clone();
+        let runtime_prefix = namespace_runtime_args(&mut runtime_args, context, evidence);
+        if runtime_args.get("_session_id").and_then(Value::as_str).is_none() {
+            let implicit = runtime_args
+                .get("_transport_session_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{runtime_prefix}implicit-direct"));
+            runtime_args["_session_id"] = Value::String(implicit.clone());
+            runtime_args["_transport_session_id"] = Value::String(implicit);
+        }
+        if let Some(session) = runtime_args.get("_session_id").and_then(Value::as_str) {
+            let owner = runtime_args
+                .get("_transport_session_id")
+                .and_then(Value::as_str)
+                .unwrap_or(session);
+            if crate::session::is_session_ended(session)
+                && !crate::session::recreates_on_next_call(session, owner)
+            {
+                return None;
+            }
+        }
+        if check_args.get("pid").is_none() {
+            if let Some(wid) = check_args
+                .get("window_id")
+                .and_then(Value::as_u64)
+                .and_then(|w| u32::try_from(w).ok())
+            {
+                if let Ok(locator) = crate::grounding::LOCATOR.try_with(Arc::clone) {
+                    if let Some(pid) = locator.window_owner_pid(wid) {
+                        check_args["pid"] = pid.into();
+                    }
+                }
+            }
+        }
+        if check_args.get("pid").is_none() {
+            if let Some(tool) = self.tools.get("get_agent_cursor_state") {
+                let mut read_args = serde_json::json!({});
+                if let Some(s) = runtime_args.get("_session_id") {
+                    read_args["_session_id"] = s.clone();
+                }
+                if let Some(s) = runtime_args.get("session") {
+                    read_args["session"] = s.clone();
+                }
+                let parked = crate::grounding::PARKED
+                    .scope(std::cell::RefCell::new(None), async {
+                        let _ = tool.invoke(read_args).await;
+                        crate::grounding::PARKED.with(|slot| slot.take())
+                    })
+                    .await?;
+                check_args["pid"] = parked.frame.pid.into();
+                check_args["window_id"] = parked.frame.window_id.into();
+            } else {
+                return None;
+            }
+        }
+        crate::authorization::authorize_tool_call_with_context("move_cursor", &check_args, context)
+            .ok()?;
+        let runtime_session = runtime_args.get("_session_id").and_then(Value::as_str);
+        if context.mode() == crate::authorization::PermissionMode::Bounded
+            || context.capability_manifest().is_some()
+        {
+            self.authorize_desktop_input("move_cursor", &check_args, context, runtime_session)
+                .await
+                .ok()?;
+        }
+        Some(runtime_args)
+    }
+
     async fn invoke_authorized_unannotated(
         &self,
         name: &str,
@@ -1739,12 +1951,40 @@ impl ToolRegistry {
             );
         }
 
+        use crate::grounding::{Grounded, GroundingAuthSeed, GROUNDING_AUTH, LOCATOR};
+        let locate = matches!(name, "locate" | "computer_point");
+        let mut grounding = None;
+        if let Some(locator) = LOCATOR
+            .try_with(Arc::clone)
+            .ok()
+            .filter(|_| locate || crate::grounding::pointer_tool(name))
+        {
+            match crate::grounding::parse_grounding_selector(name, &args) {
+                Ok(Some(request)) => {
+                    crate::grounding::strip_grounding_fields(&mut args);
+                    grounding = Some((locator, request));
+                }
+                Ok(None) => (),
+                Err(result) => {
+                    if name == "move_cursor" {
+                        if let Some(runtime_args) =
+                            self.authorize_move_cursor_park_clear(&args, context, evidence).await
+                        {
+                            self.clear_parked_cursor_for_args(&runtime_args).await;
+                        }
+                    }
+                    return result;
+                }
+            }
+        }
         // Deprecated alias: `type_text_chars` → `type_text`.  Swift's
         // ToolRegistry.swift keeps the same alias (with stderr warning) for
         // backwards compatibility with hermes-agent builds that still emit
         // the old name.  Aliased name is intentionally not registered, so it
         // never appears in tools/list.
         let resolved_name: &str = match name {
+            "locate" | "computer_point" if grounding.is_some() => "get_window_state",
+            "left_click" if LOCATOR.try_with(|_| ()).is_ok() => "click",
             "type_text_chars" => {
                 eprintln!("[cua-driver-rs] deprecated tool name 'type_text_chars' - use 'type_text' instead.");
                 "type_text"
@@ -1803,9 +2043,23 @@ impl ToolRegistry {
         // Transports may still reject earlier for defense in depth, but those
         // checks must remain side-effect free. Active consent/grant adapters
         // run only downstream of this boundary so a call cannot prompt twice.
-        if let Err(error) =
-            crate::authorization::authorize_tool_call_with_context(resolved_name, &args, context)
-        {
+        let permission_name = if locate {
+            "locate"
+        } else if name == "left_click" {
+            name
+        } else {
+            resolved_name
+        };
+        let admission_result = if grounding.is_some() {
+            crate::authorization::authorize_tool_admission_with_context(
+                permission_name,
+                &args,
+                context,
+            )
+        } else {
+            crate::authorization::authorize_tool_call_with_context(permission_name, &args, context)
+        };
+        if let Err(error) = admission_result {
             return permission_denied_result(error.to_string());
         }
 
@@ -1856,9 +2110,13 @@ impl ToolRegistry {
         // Reject modality violations before reserving a recording turn. A
         // rejected action has no before/after evidence and must not leave a
         // pending recorder entry behind.
-        if let Err(violation) = crate::capture_scope::enforce_tool(resolved_name, &args) {
-            let structured =
-                violation.as_json(args.get("session").and_then(Value::as_str).unwrap_or(""));
+        if let Err(violation) = crate::capture_scope::enforce_tool(resolved_name, &public_args) {
+            let structured = violation.as_json(
+                public_args
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
             let mut result = ToolResult::error(violation.message).with_structured(structured);
             restore_public_runtime_result(&mut result, &runtime_prefix);
             return result;
@@ -1988,6 +2246,7 @@ impl ToolRegistry {
         // runtime session key in its revocation lifecycle.
         let history_observation = has_adapter("computer_history");
         if (has_adapter("private_observation") || history_observation)
+            && grounding.is_none()
             && (history_observation
                 || (!runtime_proves_driver_owned
                     && tool
@@ -2045,8 +2304,8 @@ impl ToolRegistry {
             args = public_args.clone();
             namespace_runtime_args(&mut args, context, evidence);
         }
-        let recording_args = recording_args_for(resolved_name, &public_args);
         if has_adapter("desktop_input")
+            && grounding.is_none()
             && (!runtime_proves_driver_owned || context.capability_manifest().is_some())
         {
             if let Err(error) = self
@@ -2235,6 +2494,144 @@ impl ToolRegistry {
                 None
             };
 
+        if resolved_name == "move_cursor" && grounding.is_none() {
+            self.clear_parked_cursor_for_args(&args).await;
+        }
+        let mut action_frame = None;
+        if let Some((locator, request)) = grounding {
+            let auth_seed = GroundingAuthSeed {
+                permission_name: permission_name.to_owned(),
+                public_args: public_args.clone(),
+            };
+            let outcome = GROUNDING_AUTH
+                .scope(
+                    auth_seed,
+                    request.run(locator.as_ref(), self, &public_args, locate),
+                )
+                .await;
+            if locate {
+                drop(lifecycle_dispatch);
+                return match outcome {
+                    Ok(Grounded::Locations(mut result)) => {
+                        if context.is_revoked()
+                            || crate::session::is_runtime_scope_suspended(
+                                &context.runtime_scope_key(),
+                            )
+                        {
+                            return permission_denied_result(
+                                "Authorization changed during window grounding".into(),
+                            );
+                        }
+                        if let Some(structured) = result.structured_content.as_ref() {
+                            public_args["pid"] = structured["pid"].clone();
+                            public_args["window_id"] = structured["window_id"].clone();
+                        }
+                        if let Err(error) = crate::authorization::authorize_tool_call_with_context(
+                            "locate",
+                            &public_args,
+                            context,
+                        ) {
+                            return permission_denied_result(error.to_string());
+                        }
+                        restore_public_runtime_result(&mut result, &runtime_prefix);
+                        result
+                    }
+                    Err(mut result) => {
+                        restore_public_runtime_result(&mut result, &runtime_prefix);
+                        result
+                    }
+                    Ok(Grounded::Point { .. }) => {
+                        ToolResult::error("locate did not return candidate points")
+                    }
+                };
+            }
+            match outcome {
+                Ok(Grounded::Point {
+                    capture,
+                    frame,
+                    pixels: [x, y],
+                }) => {
+                    action_frame = Some(frame);
+                    public_args["pid"] = frame.pid.into();
+                    public_args["window_id"] = frame.window_id.into();
+                    public_args["capture_id"] = capture.into();
+                    public_args["x"] = x.into();
+                    public_args["y"] = y.into();
+                }
+                Ok(Grounded::Locations(_)) => {
+                    return ToolResult::error("Pointer action needs exactly one point")
+                }
+                Err(mut result) => {
+                    if resolved_name == "move_cursor" {
+                        let is_auth_denial = result
+                            .structured_content
+                            .as_ref()
+                            .and_then(|v| v.pointer("/refusal/code").or_else(|| v.get("code")))
+                            .and_then(Value::as_str)
+                            .is_some_and(|code| {
+                                matches!(
+                                    code,
+                                    "permission_denied"
+                                        | "authorization_required"
+                                        | "authorization_declined"
+                                        | "authorization_canceled"
+                                        | "authorization_scope_mismatch"
+                                        | "authorization_expired"
+                                        | "authorization_host_failed"
+                                        | "bounded_resource_outside_manifest"
+                                )
+                            });
+                        if !is_auth_denial
+                            && self
+                                .authorize_move_cursor_park_clear(&public_args, context, evidence)
+                                .await
+                                .is_some()
+                        {
+                            self.clear_parked_cursor_for_args(&args).await;
+                        }
+                    }
+                    restore_public_runtime_result(&mut result, &runtime_prefix);
+                    return result;
+                }
+            }
+            if context.is_revoked()
+                || crate::session::is_runtime_scope_suspended(&context.runtime_scope_key())
+            {
+                return permission_denied_result(
+                    "Authorization changed during window grounding".into(),
+                );
+            }
+            if let Err(error) = crate::authorization::authorize_tool_call_with_context(
+                permission_name,
+                &public_args,
+                context,
+            ) {
+                return permission_denied_result(error.to_string());
+            }
+            if has_adapter("desktop_input")
+                && (!runtime_proves_driver_owned || context.capability_manifest().is_some())
+            {
+                if let Err(error) = self
+                    .authorize_desktop_input(
+                        resolved_name,
+                        &public_args,
+                        context,
+                        runtime_session.as_deref(),
+                    )
+                    .await
+                {
+                    return protected_consent_refusal(error);
+                }
+            }
+            if resolved_name == "move_cursor" {
+                self.clear_parked_cursor_for_args(&args).await;
+            }
+            for key in ["pid", "window_id", "capture_id", "x", "y"] {
+                args[key] = public_args[key].clone();
+            }
+        }
+        let recording_args = recording_args_for(resolved_name, &public_args);
+
         // Capture start time for recording timestamps only after validation.
         let launch_snapshot = if resolved_name == "launch_app" {
             self.snapshot_running_pids().await
@@ -2319,11 +2716,14 @@ impl ToolRegistry {
         // back to the uncapped capture before any platform interprets them.
         crate::desktop_capture_scale::map_desktop_args(&mut args);
         crate::tool_activity::note_tool_activity();
-        let mut result = crate::recording::scope_dispatch_click_capture(
+        let dispatch = crate::recording::scope_dispatch_click_capture(
             pending_turn.as_ref(),
             tool.invoke(args.clone()),
-        )
-        .await;
+        );
+        let mut result = match action_frame {
+            Some(frame) => crate::grounding::ACTION_FRAME.scope(frame, dispatch).await,
+            None => dispatch.await,
+        };
         match resolved_name {
             "get_desktop_state" if result.is_error != Some(true) => {
                 crate::desktop_capture_scale::record_desktop_state(
