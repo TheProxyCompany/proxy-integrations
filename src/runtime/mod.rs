@@ -72,13 +72,17 @@ pub struct OAuthAccountIdentity {
     pub avatar_url: Option<String>,
 }
 
-pub fn cloud_account_credential_key(provider: &str, provider_account_id: &str) -> String {
+fn cloud_account_id(provider: &str, provider_account_id: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(provider.as_bytes());
     hasher.update(b":");
     hasher.update(provider_account_id.as_bytes());
     let digest = hex::encode(hasher.finalize());
-    format!("oauth-cloud-{}-{}", provider, &digest[..24])
+    format!("cloud-{provider}-{}", &digest[..24])
+}
+
+pub fn cloud_account_credential_key(provider: &str, provider_account_id: &str) -> String {
+    format!("oauth-{}", cloud_account_id(provider, provider_account_id))
 }
 
 /// Integration manager - handles CRUD and connection lifecycle
@@ -126,6 +130,14 @@ pub const MESSAGES_MCP_SLUG: &str = "messages";
 pub(crate) const MESSAGES_MCP_NAME: &str = "Messages";
 pub(crate) const MESSAGES_MCP_DESCRIPTION: &str =
     "Read local Messages history, resolve contacts, and send through Messages.";
+pub const X_MCP_INTEGRATION_ID: &str = "int_x_mcp";
+pub const X_MCP_SLUG: &str = "x";
+const X_MCP_NAME: &str = "X";
+const X_MCP_DESCRIPTION: &str = "Read posts and bookmarks from a connected X account.";
+fn x_mcp_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/mcp/x")
+}
+
 pub const MAIL_MCP_INTEGRATION_ID: &str = "int_mail_mcp";
 pub const MAIL_MCP_SLUG: &str = "mail";
 pub(crate) const MAIL_MCP_NAME: &str = "Mail";
@@ -146,7 +158,8 @@ pub const COMPUTER_USE_SLUG: &str = "computer-use";
 pub(crate) const COMPUTER_USE_NAME: &str = "Computer Use";
 pub(crate) const COMPUTER_USE_DESCRIPTION: &str =
     "Inspect windows and operate approved apps on this Mac.";
-pub const BUILTIN_INTEGRATION_SLUGS: [&str; 10] = [
+pub const BUILTIN_INTEGRATION_SLUGS: [&str; 11] = [
+    X_MCP_SLUG,
     PROXY_MCP_SLUG,
     PROXY_FEEDBACK_SLUG,
     PARTY_MCP_SLUG,
