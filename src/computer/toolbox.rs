@@ -382,6 +382,97 @@ fn ensure_direct_helper_identity(args: &mut Value) {
     obj.insert("_transport_session_id".to_string(), json!(cli_id));
 }
 
+#[derive(Debug, Clone)]
+pub struct VerifiedElementTarget {
+    pub pid: i32,
+    pub window_id: u64,
+    pub role: String,
+    pub subrole: Option<String>,
+    pub bundle_id: Option<String>,
+    pub document_url: Option<String>,
+}
+
+/// Resolve an `element_token` against the live AX snapshot store and inspect its
+/// role, subrole, owning application bundle ID, and enclosing web/document URL.
+pub fn inspect_element_token_target(
+    pid_arg: Option<i64>,
+    window_id_arg: Option<i64>,
+    token: &str,
+) -> Result<VerifiedElementTarget, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let store = cua_driver_core::snapshot_store::current_runtime_store::<
+            platform_macos::ax::snapshot::AxSnapshot,
+        >()
+        .ok_or_else(|| {
+            "No active accessibility snapshot store; call get_window_state before vault_autofill"
+                .to_string()
+        })?;
+
+        let (resolved_pid, resolved_window_id) = store
+            .pid_and_window_id_for_token(token)
+            .ok_or_else(|| {
+                format!(
+                    "Element token '{token}' is stale or unknown; call get_window_state on the target window first"
+                )
+            })?;
+
+        if let Some(p) = pid_arg {
+            if p != i64::from(resolved_pid) {
+                return Err(format!(
+                    "Element token '{token}' belongs to pid {resolved_pid}, not requested pid {p}"
+                ));
+            }
+        }
+        if let Some(w) = window_id_arg {
+            if w as u64 != resolved_window_id {
+                return Err(format!(
+                    "Element token '{token}' belongs to window_id {resolved_window_id}, not requested window_id {w}"
+                ));
+            }
+        }
+
+        let resolve_args = json!({
+            "element_token": token,
+            "window_id": resolved_window_id,
+        });
+        let element = match store.resolve(resolved_pid, &resolve_args) {
+            Ok(cua_driver_core::element_token::ResolvedElement::Element { element, .. }) => {
+                element
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "Element token '{token}' could not be resolved to an AX element"
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "Element token '{token}' is stale or out of range; re-snapshot the target window"
+                ));
+            }
+        };
+
+        let info = element.inspect_security_info();
+        let role = info.role.ok_or_else(|| {
+            format!("Unable to read AXRole for element token '{token}'; refusing autofill")
+        })?;
+        let bundle_id = platform_macos::apps::bundle_id_for_pid(resolved_pid);
+        Ok(VerifiedElementTarget {
+            pid: resolved_pid,
+            window_id: resolved_window_id,
+            role,
+            subrole: info.subrole,
+            bundle_id,
+            document_url: info.document_url,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid_arg, window_id_arg, token);
+        Err("Vault autofill element verification requires macOS Accessibility".to_string())
+    }
+}
+
 pub fn window_id_for_element_token(token: &str) -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
