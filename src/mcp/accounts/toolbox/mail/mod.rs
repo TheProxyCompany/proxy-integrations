@@ -4,7 +4,9 @@ mod compose;
 mod deliver;
 mod proxy_ing;
 
-pub use deliver::{compose, deliver_approved, deliver_direct, save_draft};
+pub use deliver::{
+    compose, delete_draft, deliver_approved, deliver_direct, save_draft, update_draft,
+};
 
 use std::sync::Arc;
 
@@ -20,6 +22,8 @@ use proxy_ing::{
     build_proxy_ing_folders, get_proxy_ing_message_payload, matches_proxy_ing_filter,
     proxy_ing_account_descriptor, search_proxy_ing_messages, targets_only_proxy_ing,
 };
+
+pub const EMAIL_VOICE_GUIDANCE: &str = "Default to a confident peer-to-peer email voice: avoid deferential shrink-words like \"just wanted to\", \"anyway,\", \"no need to reply\", or \"really enjoyed\". Drop unnecessary technical or numeric parentheticals unless required to act (such as an order ID for support). Vary openings and sign-offs naturally (never a Markdown \"- Name\" bullet). Never use em dashes.";
 
 pub fn tools() -> Vec<ToolDefinition> {
     let provider_enum = json!(["proxy.ing", "google", "microsoft", "local"]);
@@ -105,19 +109,39 @@ pub fn tools() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "mail_create_draft".to_string(),
             title: Some("Create Mail Draft".to_string()),
-            description:
-                "Save a draft without sending it. Pass reply_to_id to draft a reply in its original thread."
-                    .to_string(),
+            description: format!(
+                "Save a draft without sending it. Pass reply_to_id to draft a reply in its original thread. Proxy tracks drafts it creates and automatically updates or removes superseded Proxy drafts on the same thread or to the same recipients without touching human-written drafts. {EMAIL_VOICE_GUIDANCE}"
+            ),
             annotations: write_annotations(),
             input_schema: compose_schema(&provider_enum),
             output_schema: None,
         },
         ToolDefinition {
+            name: "mail_update_draft".to_string(),
+            title: Some("Update Mail Draft".to_string()),
+            description: format!(
+                "Update an existing mail draft in place by draft_id across native @proxy.ing, Google, Microsoft, and Apple Mail accounts. Only update drafts created by Proxy unless the user explicitly asks to edit a specific draft. {EMAIL_VOICE_GUIDANCE}"
+            ),
+            annotations: write_annotations(),
+            input_schema: update_draft_schema(&provider_enum),
+            output_schema: None,
+        },
+        ToolDefinition {
+            name: "mail_delete_draft".to_string(),
+            title: Some("Delete Mail Draft".to_string()),
+            description:
+                "Delete an existing mail draft by draft_id across native @proxy.ing, Google, Microsoft, and Apple Mail accounts. Fails soft if the draft was already deleted. Only delete drafts created by Proxy unless the user explicitly asks to remove a specific draft."
+                    .to_string(),
+            annotations: delete_annotations(),
+            input_schema: delete_draft_schema(&provider_enum),
+            output_schema: None,
+        },
+        ToolDefinition {
             name: "mail_send".to_string(),
             title: Some("Send Mail".to_string()),
-            description:
-                "Send an email or pass reply_to_id to reply in its original thread. By default agent sends stage a pending Move (status: \"pending\", sent: false, move_id); do not resubmit it. When Agent Send Email is enabled on this Mac, local sends deliver immediately and return sent: true with the provider receipt."
-                    .to_string(),
+            description: format!(
+                "Send an email or pass reply_to_id to reply in its original thread. By default agent sends stage a pending Move (status: \"pending\", sent: false, move_id); do not resubmit it. When Agent Send Email is enabled on this Mac, local sends deliver immediately and return sent: true with the provider receipt. Sending automatically cleans up superseded Proxy-created drafts on the same thread or to the same recipients. {EMAIL_VOICE_GUIDANCE}"
+            ),
             annotations: write_annotations(),
             input_schema: compose_schema(&provider_enum),
             output_schema: None,
@@ -170,6 +194,48 @@ fn compose_schema(provider_enum: &Value) -> Value {
         },
         "required": ["body"],
         "anyOf": [{"required": ["reply_to_id"]}, {"required": ["to", "subject"]}]
+    })
+}
+
+fn update_draft_schema(provider_enum: &Value) -> Value {
+    let mut schema = compose_schema(provider_enum);
+    if let Some(props) = schema["properties"].as_object_mut() {
+        props.insert(
+            "draft_id".to_string(),
+            json!({
+                "type": "string",
+                "description": "Existing draft ID to update."
+            }),
+        );
+    }
+    schema["required"] = json!(["draft_id", "body"]);
+    schema
+}
+
+fn delete_draft_schema(provider_enum: &Value) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "draft_id": {
+                "type": "string",
+                "description": "Existing draft ID to delete."
+            },
+            "provider": { "type": "string", "enum": provider_enum },
+            "account": {
+                "type": "string",
+                "description": "Optional account selector (email, account ID, or proxy.ing username). Inferred automatically for tracked Proxy drafts."
+            }
+        },
+        "required": ["draft_id"]
+    })
+}
+
+fn delete_annotations() -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true
     })
 }
 

@@ -158,6 +158,30 @@ pub trait MailHost: Send + Sync {
         mode: MailDispatchMode<'_>,
     ) -> Result<ProxyIngDispatchOutcome, String>;
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrackedProxyMailDraft {
+    pub provider: String,
+    pub account: String,
+    pub draft_id: String,
+    pub thread_id: Option<String>,
+    pub reply_to_id: Option<String>,
+    pub recipients_normalized: String,
+    pub subject: String,
+}
+
+pub fn normalize_recipients_key(to: &[String], cc: &[String]) -> String {
+    let mut normalized: Vec<String> = to
+        .iter()
+        .chain(cc.iter())
+        .map(|addr| addr.trim().to_ascii_lowercase())
+        .filter(|addr| !addr.is_empty())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized.join(",")
+}
+
 pub trait Mailbox {
     fn ensure_welcome_proxy_ing_mail(&self) -> Result<(), String>;
     fn unread_proxy_ing_mail_count(&self, mailbox: Option<&str>) -> Result<usize, String>;
@@ -179,4 +203,33 @@ pub trait Mailbox {
         unread: bool,
     ) -> Result<Option<ProxyIngMailMessage>, String>;
     fn resolve_local_proxy_ing_email_address(&self) -> String;
+    fn update_proxy_ing_mail_draft(
+        &self,
+        id: &str,
+        to_addresses: &[String],
+        cc_addresses: &[String],
+        subject: &str,
+        body_text: &str,
+        body_html: Option<&str>,
+    ) -> Result<Option<ProxyIngMailMessage>, String>;
+    fn delete_proxy_ing_mail_draft(&self, id: &str) -> Result<bool, String>;
+    fn record_tracked_proxy_draft(&self, draft: &TrackedProxyMailDraft) -> Result<(), String>;
+    fn find_tracked_proxy_drafts(
+        &self,
+        provider: &str,
+        account: &str,
+        thread_id: Option<&str>,
+        reply_to_id: Option<&str>,
+        recipients_normalized: &str,
+    ) -> Result<Vec<TrackedProxyMailDraft>, String>;
+    fn find_tracked_proxy_draft_by_id(
+        &self,
+        draft_id: &str,
+    ) -> Result<Option<TrackedProxyMailDraft>, String>;
+    fn remove_tracked_proxy_draft(
+        &self,
+        provider: &str,
+        account: &str,
+        draft_id: &str,
+    ) -> Result<(), String>;
 }

@@ -33,6 +33,8 @@ pub async fn handle_mail_tool_call(
             )
             .await
         }
+        "mail_update_draft" => toolbox::mail::update_draft(&args, pool).await,
+        "mail_delete_draft" => toolbox::mail::delete_draft(&args, pool).await,
         _ => ToolCallResult::error(format!("Unknown mail tool: {}", call.name)),
     }
 }
