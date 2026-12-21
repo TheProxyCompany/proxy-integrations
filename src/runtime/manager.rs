@@ -722,8 +722,9 @@ impl<'a> IntegrationManager<'a> {
         })
     }
 
-    /// Mark the integration uninstalled to block re-import and remove it from mcp.json.
-    pub fn delete(&self, integration_id: &str) -> Result<(), IntegrationError> {
+    /// Mark the integration uninstalled in SQLite and return its slug if it existed.
+    /// Does not perform disk I/O so callers can hold a DB write lock across this step only.
+    pub fn delete_in_db(&self, integration_id: &str) -> Result<Option<String>, IntegrationError> {
         let integration = self.get(integration_id)?;
         if let Some(ref integration) = integration {
             if is_builtin_integration_slug(&integration.slug) {
@@ -742,17 +743,26 @@ impl<'a> IntegrationManager<'a> {
             )
             .map_err(|e| db_err("Failed to uninstall integration", e))?;
 
-        if let Some(integration) = integration {
-            if let Ok(data_dir) = self.resolve_data_dir() {
-                let catalog_path = data_dir.join("mcp.json");
-                if let Ok(mut catalog) = load_or_create_mcp_catalog(&catalog_path) {
-                    if catalog.mcp_servers.remove(&integration.slug).is_some() {
-                        let _ = write_mcp_catalog(&catalog_path, &catalog);
-                    }
+        Ok(integration.map(|item| item.slug))
+    }
+
+    /// Remove a deleted integration's entry from local `mcp.json`.
+    pub fn remove_slug_from_mcp_catalog(&self, slug: &str) {
+        if let Ok(data_dir) = self.resolve_data_dir() {
+            let catalog_path = data_dir.join("mcp.json");
+            if let Ok(mut catalog) = load_or_create_mcp_catalog(&catalog_path) {
+                if catalog.mcp_servers.remove(slug).is_some() {
+                    let _ = write_mcp_catalog(&catalog_path, &catalog);
                 }
             }
         }
+    }
 
+    /// Mark the integration uninstalled to block re-import and remove it from mcp.json.
+    pub fn delete(&self, integration_id: &str) -> Result<(), IntegrationError> {
+        if let Some(slug) = self.delete_in_db(integration_id)? {
+            self.remove_slug_from_mcp_catalog(&slug);
+        }
         Ok(())
     }
 
