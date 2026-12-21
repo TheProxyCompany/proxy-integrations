@@ -769,7 +769,7 @@ impl<'a> IntegrationManager<'a> {
         Ok(())
     }
 
-    /// Always-on integrations (`proxy-mcp`, `party-mcp`) cannot be unequipped.
+    /// Party tools cannot be unequipped.
     pub fn unequip_from_loadout(
         &self,
         loadout_id: &str,
