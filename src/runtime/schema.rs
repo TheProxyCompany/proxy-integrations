@@ -482,12 +482,6 @@ pub fn find_cloud_account_by_credential_key(
     .map_err(|e| IntegrationError::Other(format!("Failed to query cloud account: {e}")))
 }
 
-/// Get integrations equipped on a loadout, plus the always-on proxy-mcp.
-///
-/// Every seat gets the builtin proxy-mcp without a loadout row: when no row
-/// names it and this device's proxy-mcp is connected, it is added with
-/// source "builtin". Rows keep their own source, except always-on slugs,
-/// which always read "builtin".
 pub fn get_loadout_integrations(
     conn: &Connection,
     loadout_id: &str,
@@ -530,17 +524,37 @@ pub fn get_loadout_integrations(
         integrations.push(row.map_err(|e| IntegrationError::Other(format!("Row error: {}", e)))?);
     }
 
-    if !integrations
-        .iter()
-        .any(|integration| integration.slug == PROXY_MCP_SLUG)
-    {
-        if let Some(mut proxy_mcp) = get_integration_by_slug(conn, PROXY_MCP_SLUG)? {
-            if proxy_mcp.status == IntegrationStatus::Connected {
-                proxy_mcp.source = Some(ALWAYS_ON_LOADOUT_SOURCE.to_string());
-                integrations.push(proxy_mcp);
-                integrations.sort_by(|left, right| left.name.cmp(&right.name));
+    let proxy = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_loadouts WHERE id = ?1 AND agent_id = 'proxy')",
+            [loadout_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|e| IntegrationError::Other(format!("Loadout owner: {e}")))?;
+    if proxy {
+        if !integrations
+            .iter()
+            .any(|integration| integration.slug == PROXY_MCP_SLUG)
+        {
+            if let Some(mut proxy_mcp) = get_integration_by_slug(conn, PROXY_MCP_SLUG)? {
+                if proxy_mcp.status == IntegrationStatus::Connected {
+                    proxy_mcp.source = Some(ALWAYS_ON_LOADOUT_SOURCE.to_string());
+                    integrations.push(proxy_mcp);
+                    integrations.sort_by(|left, right| left.name.cmp(&right.name));
+                }
             }
         }
+    } else {
+        integrations.retain_mut(|integration| {
+            if integration.slug != PROXY_MCP_SLUG {
+                return true;
+            }
+            let Some(tools) = &mut integration.allowed_tools else {
+                return false;
+            };
+            tools.retain(|name| name != "proxy_make_move");
+            !tools.is_empty()
+        });
     }
     Ok(integrations)
 }
