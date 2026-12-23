@@ -131,6 +131,14 @@ impl<'a> IntegrationManager<'a> {
         health_mcp_url
     );
     builtin_http_integration!(
+        ensure_builtin_spotify_mcp,
+        SPOTIFY_MCP_INTEGRATION_ID,
+        SPOTIFY_MCP_SLUG,
+        SPOTIFY_MCP_NAME,
+        SPOTIFY_MCP_DESCRIPTION,
+        spotify_mcp_url
+    );
+    builtin_http_integration!(
         ensure_builtin_computer_use,
         COMPUTER_USE_INTEGRATION_ID,
         COMPUTER_USE_SLUG,
