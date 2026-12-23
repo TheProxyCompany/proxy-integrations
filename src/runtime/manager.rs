@@ -263,10 +263,11 @@ impl<'a> IntegrationManager<'a> {
 
     /// Remove one connected cloud account and its integration grants, returning its Keychain key.
     pub fn disconnect_cloud_account(&self, account_id: &str) -> Result<String, IntegrationError> {
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|e| db_err("Failed to begin cloud account disconnect", e))?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|e| db_err("Failed to begin cloud account disconnect", e))?;
         let credential_key: String = tx
             .query_row(
                 "SELECT credential_key FROM cloud_accounts WHERE id = ?1",
@@ -564,10 +565,11 @@ impl<'a> IntegrationManager<'a> {
         grant_ids.sort();
         grant_ids.dedup();
 
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|e| db_err("Failed to begin OAuth account transaction", e))?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|e| db_err("Failed to begin OAuth account transaction", e))?;
 
         let anchor_exists: bool = tx
             .query_row(
@@ -720,8 +722,9 @@ impl<'a> IntegrationManager<'a> {
         })
     }
 
-    /// Mark the integration uninstalled to block re-import and remove it from mcp.json.
-    pub fn delete(&self, integration_id: &str) -> Result<(), IntegrationError> {
+    /// Mark the integration uninstalled in SQLite and return its slug if it existed.
+    /// Does not perform disk I/O so callers can hold a DB write lock across this step only.
+    pub fn delete_in_db(&self, integration_id: &str) -> Result<Option<String>, IntegrationError> {
         let integration = self.get(integration_id)?;
         if let Some(ref integration) = integration {
             if is_builtin_integration_slug(&integration.slug) {
@@ -740,17 +743,26 @@ impl<'a> IntegrationManager<'a> {
             )
             .map_err(|e| db_err("Failed to uninstall integration", e))?;
 
-        if let Some(integration) = integration {
-            if let Ok(data_dir) = self.resolve_data_dir() {
-                let catalog_path = data_dir.join("mcp.json");
-                if let Ok(mut catalog) = load_or_create_mcp_catalog(&catalog_path) {
-                    if catalog.mcp_servers.remove(&integration.slug).is_some() {
-                        let _ = write_mcp_catalog(&catalog_path, &catalog);
-                    }
+        Ok(integration.map(|item| item.slug))
+    }
+
+    /// Remove a deleted integration's entry from local `mcp.json`.
+    pub fn remove_slug_from_mcp_catalog(&self, slug: &str) {
+        if let Ok(data_dir) = self.resolve_data_dir() {
+            let catalog_path = data_dir.join("mcp.json");
+            if let Ok(mut catalog) = load_or_create_mcp_catalog(&catalog_path) {
+                if catalog.mcp_servers.remove(slug).is_some() {
+                    let _ = write_mcp_catalog(&catalog_path, &catalog);
                 }
             }
         }
+    }
 
+    /// Mark the integration uninstalled to block re-import and remove it from mcp.json.
+    pub fn delete(&self, integration_id: &str) -> Result<(), IntegrationError> {
+        if let Some(slug) = self.delete_in_db(integration_id)? {
+            self.remove_slug_from_mcp_catalog(&slug);
+        }
         Ok(())
     }
 
@@ -862,76 +874,5 @@ fn cloud_account_id(provider: &str, provider_account_id: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn oauth_account_connection_rolls_back_account_grant_and_integration_writes() {
-        let conn = Connection::open_in_memory().expect("open in-memory db");
-        conn.execute_batch("PRAGMA foreign_keys = ON;")
-            .expect("enable foreign keys");
-        let manager = IntegrationManager::new(&conn);
-        manager.init_schema().expect("init integration schema");
-        let mail = manager
-            .ensure_builtin_mail_mcp(None)
-            .expect("seed mail integration");
-        conn.execute(
-            "UPDATE integrations SET status = 'pending', credential_key = ?1, oauth_expires_at = ?2, oauth_state = ?3 WHERE id = ?4",
-            params![
-                "generic-mail-credential",
-                "generic-mail-expiry",
-                "mail-pending-state",
-                mail.id,
-            ],
-        )
-        .expect("seed mail OAuth state");
-
-        let account = OAuthAccountIdentity {
-            provider: "google".to_string(),
-            provider_account_id: "rollback-subject".to_string(),
-            email: "rollback@example.com".to_string(),
-            display_name: None,
-            avatar_url: None,
-        };
-        let credential_key =
-            cloud_account_credential_key(&account.provider, &account.provider_account_id);
-
-        let error = manager
-            .mark_oauth_connected_with_account(
-                &mail.id,
-                &credential_key,
-                Some("2026-05-25T12:00:00Z"),
-                Some(&account),
-                &[mail.id.clone(), "missing-integration".to_string()],
-                &[],
-            )
-            .expect_err("missing grant integration should fail");
-        assert!(error.to_string().contains("cloud account grant"));
-
-        let account_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM cloud_accounts", [], |row| row.get(0))
-            .expect("count rolled-back accounts");
-        let grant_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM cloud_account_grants", [], |row| {
-                row.get(0)
-            })
-            .expect("count rolled-back grants");
-        assert_eq!(account_count, 0);
-        assert_eq!(grant_count, 0);
-
-        let integration_state: (String, Option<String>, Option<String>, Option<String>) = conn
-            .query_row(
-                "SELECT status, credential_key, oauth_expires_at, oauth_state FROM integrations WHERE id = ?1",
-                params![mail.id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .expect("load rolled-back integration");
-        assert_eq!(integration_state.0, "pending");
-        assert_eq!(
-            integration_state.1.as_deref(),
-            Some("generic-mail-credential")
-        );
-        assert_eq!(integration_state.2.as_deref(), Some("generic-mail-expiry"));
-        assert_eq!(integration_state.3.as_deref(), Some("mail-pending-state"));
-    }
-}
+#[path = "manager_tests.rs"]
+mod tests;
