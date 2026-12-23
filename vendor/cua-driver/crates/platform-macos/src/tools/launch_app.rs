@@ -36,10 +36,8 @@ fn def() -> &'static ToolDef {
              (same shape as `list_windows`) so callers can skip an extra round-trip before \
              `get_window_state(pid, window_id)`. `launch_state` distinguishes whether the \
              request was sent, the process is running, and a window is ready. When the \
-             focus-steal belt-and-braces \
-             demotion check ran (target pid ≠ prior frontmost), the response also includes \
-             `self_activation_suppressed: bool` - true if focus stayed with the prior \
-             frontmost, false if the launched app held focus despite the re-demote attempt."
+             focus check ran, `self_activation_suppressed` is true only when another app \
+             was confirmed frontmost and the last demotion, if needed, succeeded."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -366,15 +364,6 @@ impl Tool for LaunchAppTool {
                     tokio::time::sleep(std::time::Duration::from_millis(window_ms)).await;
                     drop(targeted_lease);
 
-                    // Belt-and-braces LOOP: if the target ever pops back
-                    // to the foreground after the lease drops (rare -
-                    // observer already covered the suppression window -
-                    // but happens when the activation fires literally on
-                    // the same tokio tick the lease dropped), demote it.
-                    // Loop 5x200ms = 1s of post-window coverage. Each
-                    // iteration is cheap (one frontmost_pid + maybe one
-                    // activate_pid call) so this stays well under the
-                    // RPC budget even when the demote keeps working.
                     let mut demotion_succeeded = true;
                     for _ in 0..5 {
                         let frontmost_now = crate::apps::frontmost_pid();
@@ -402,8 +391,10 @@ impl Tool for LaunchAppTool {
                     }
                     // Final in-call state determines the structured response.
                     let final_frontmost = crate::apps::frontmost_pid();
-                    self_activation_suppressed =
-                        Some(final_frontmost != Some(*pid) && demotion_succeeded);
+                    self_activation_suppressed = Some(
+                        final_frontmost.is_some_and(|frontmost| frontmost != *pid)
+                            && demotion_succeeded,
+                    );
 
                     // Detached late-activation watchdog (slow path only).
                     //
@@ -460,7 +451,13 @@ impl Tool for LaunchAppTool {
                                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                                 if crate::apps::frontmost_pid() == Some(launched_pid) {
                                     late_activations += 1;
-                                    let _ = crate::apps::activate_pid(prior_pid);
+                                    if !crate::apps::activate_pid(prior_pid) {
+                                        tracing::warn!(
+                                            launched_pid,
+                                            prior_pid,
+                                            "Could not restore prior frontmost app"
+                                        );
+                                    }
                                 }
                             }
                             if late_activations > 0 {
@@ -469,8 +466,7 @@ impl Tool for LaunchAppTool {
                                     launched_pid,
                                     prior_pid,
                                     late_activations,
-                                    "watchdog demoted post-RPC late activations \
-                                     - slow-path window may need tuning"
+                                    "Observed activations after the background launch"
                                 );
                             }
                         });
@@ -561,6 +557,9 @@ impl Tool for LaunchAppTool {
                 // a stale `false` would be misleading.
                 if let Some(suppressed) = self_activation_suppressed {
                     structured["self_activation_suppressed"] = serde_json::Value::Bool(suppressed);
+                }
+                if self_activation_suppressed == Some(false) {
+                    return structured_launch_error("background_focus_unconfirmed", "The app launched, but background focus could not be confirmed. Do not repeat the launch.".into(), structured);
                 }
                 ToolResult::text(summary).with_structured(structured)
             }
