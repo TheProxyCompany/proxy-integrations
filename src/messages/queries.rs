@@ -21,6 +21,7 @@ pub(super) fn query_messages(
                   NULLIF(h.id, ''), NULLIF(m.service, ''), NULLIF(m.subject, ''),
                   COALESCE(NULLIF(c.guid, ''), NULLIF(c.chat_identifier, ''), 'chat-' || c.ROWID),
                   NULLIF(c.chat_identifier, ''), NULLIF(c.display_name, ''),
+                  (SELECT COUNT(*) FROM chat_handle_join chj WHERE chj.chat_id = c.ROWID),
                   NULLIF(m.associated_message_guid, ''), m.associated_message_type,
                   NULLIF(m.associated_message_emoji, ''),
                   {originator_guid_expr}, {originator_part_expr}
@@ -79,11 +80,13 @@ pub(super) fn query_messages(
         let sender_name = sender
             .as_deref()
             .and_then(|handle| contacts.resolve(handle));
-        let associated_guid: Option<String> = row.get(12)?;
-        let associated_type: Option<i64> = row.get(13)?;
-        let associated_emoji: Option<String> = row.get(14)?;
-        let reply_to_guid: Option<String> = row.get(15)?;
-        let _thread_originator_part: Option<String> = row.get(16)?;
+        let chat_guid: String = row.get(9)?;
+        let participant_count: usize = row.get::<_, i64>(12)?.max(0) as usize;
+        let associated_guid: Option<String> = row.get(13)?;
+        let associated_type: Option<i64> = row.get(14)?;
+        let associated_emoji: Option<String> = row.get(15)?;
+        let reply_to_guid: Option<String> = row.get(16)?;
+        let _thread_originator_part: Option<String> = row.get(17)?;
         let mentions = attributed
             .as_deref()
             .map(extract_attributed_mentions)
@@ -97,7 +100,8 @@ pub(super) fn query_messages(
         messages.push(MessageRecord {
             row_id,
             guid,
-            chat_guid: row.get(9)?,
+            is_group: is_group_chat(&chat_guid, participant_count),
+            chat_guid,
             chat_identifier: row.get(10)?,
             chat_display_name: row.get(11)?,
             sender,
@@ -172,7 +176,7 @@ fn replies_by_guid(
         .join(",");
     let sql = format!(
         r#"SELECT m.ROWID, COALESCE(NULLIF(m.guid, ''), 'message-' || m.ROWID),
-                  m.text, m.attributedBody, NULLIF(h.id, '')
+                  m.text, m.attributedBody, NULLIF(h.id, ''), COALESCE(m.is_from_me, 0)
            FROM message m
            LEFT JOIN handle h ON h.ROWID = m.handle_id
            WHERE m.guid IN ({placeholders})"#
@@ -189,6 +193,7 @@ fn replies_by_guid(
         let plain_text: Option<String> = row.get(2)?;
         let attributed: Option<Vec<u8>> = row.get(3)?;
         let sender: Option<String> = row.get(4)?;
+        let is_from_me = row.get::<_, i64>(5)? != 0;
         let sender_name = sender
             .as_deref()
             .and_then(|handle| contacts.resolve(handle));
@@ -201,6 +206,7 @@ fn replies_by_guid(
             guid,
             sender,
             sender_name,
+            is_from_me,
             text,
         })
     })?;
