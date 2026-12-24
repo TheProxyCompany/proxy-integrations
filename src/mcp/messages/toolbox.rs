@@ -85,7 +85,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
         tool(
             "messages_send",
             "Send Message",
-            "Send or propose a message to a phone number, email address or existing chat. Include text, one local photo or video, or both. By default this stages a pending Move (status: \"pending\", sent: false, move_id); do not resubmit it. Group chats and automated background habits always stage a Move for explicit review even when Agent Send Text is enabled. When Agent Send Text is enabled on this Mac, interactive local 1-on-1 sends deliver immediately and return sent: true with the delivery receipt.",
+            "Send or propose a message to a phone number, email address or existing chat. Include text, one local photo or video, or both. By default this stages a pending Move (status: \"pending\", sent: false, move_id); do not resubmit it. When Agent Send Text is enabled on this Mac, local sends deliver immediately and return sent: true with the delivery receipt.",
             json!({
                 "type":"object",
                 "properties":{
