@@ -223,6 +223,7 @@ fn inline_reply_context_resolves_originator_with_or_without_part_prefix() {
             guid: "msg-old".to_string(),
             sender: Some("+14155551234".to_string()),
             sender_name: Some("Alice Smith".to_string()),
+            is_from_me: false,
             text: "older".to_string(),
         })
     );
