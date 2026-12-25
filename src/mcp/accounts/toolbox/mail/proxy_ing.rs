@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{json, Value};
 
 use crate::mcp::accounts::mail_host::{
@@ -176,10 +176,49 @@ pub(super) fn build_proxy_ing_folders(
     ]
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SearchDateBounds {
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+}
+
+pub(super) fn parse_search_date_bounds(args: &Value) -> Result<SearchDateBounds, String> {
+    let since = parse_optional_date_arg(args, "since")?;
+    let until = parse_optional_date_arg(args, "until")?;
+    if let (Some(s), Some(u)) = (since, until) {
+        if s >= u {
+            return Err("Invalid parameter: 'since' must be before 'until'".to_string());
+        }
+    }
+    Ok(SearchDateBounds { since, until })
+}
+
+fn parse_optional_date_arg(args: &Value, key: &str) -> Result<Option<DateTime<Utc>>, String> {
+    let Some(raw_val) = args.get(key) else {
+        return Ok(None);
+    };
+    if raw_val.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = raw_val.as_str() else {
+        return Err(format!(
+            "Invalid parameter: '{key}' must be an ISO-8601 timestamp or YYYY-MM-DD date"
+        ));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    parse_iso_timestamp(trimmed).map(Some).ok_or_else(|| {
+        format!("Invalid parameter: '{key}' must be an ISO-8601 timestamp or YYYY-MM-DD date")
+    })
+}
+
 pub(super) fn search_proxy_ing_messages(
     pool: &Option<Arc<dyn MailHost>>,
     args: &Value,
     local_email: &str,
+    date_bounds: SearchDateBounds,
 ) -> (Vec<Value>, usize) {
     let Some(pool) = pool.as_ref() else {
         return (Vec::new(), 0);
@@ -217,14 +256,8 @@ pub(super) fn search_proxy_ing_messages(
         .and_then(Value::as_bool)
         .unwrap_or(false)
         || unread_from_folder;
-    let since_ts = args
-        .get("since")
-        .and_then(Value::as_str)
-        .and_then(parse_iso_timestamp);
-    let until_ts = args
-        .get("until")
-        .and_then(Value::as_str)
-        .and_then(parse_iso_timestamp);
+    let since_ts = date_bounds.since;
+    let until_ts = date_bounds.until;
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
@@ -303,9 +336,21 @@ fn serialize_mcp_mail_message(msg: &ProxyIngMailMessage, local_email: &str) -> V
 }
 
 fn parse_iso_timestamp(raw: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw.trim())
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+    let trimmed = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if trimmed.len() == 10 && trimmed.is_ascii() {
+        let bytes = trimmed.as_bytes();
+        if bytes[4] == b'-' && bytes[7] == b'-' {
+            if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+                return date
+                    .and_hms_opt(0, 0, 0)
+                    .map(|naive| naive.and_utc());
+            }
+        }
+    }
+    None
 }
 
 fn matches_time_bounds(
@@ -317,7 +362,7 @@ fn matches_time_bounds(
         return true;
     }
     let Some(ts) = parse_iso_timestamp(created_at) else {
-        return true;
+        return false;
     };
     if let Some(s) = since {
         if ts < s {
@@ -325,7 +370,7 @@ fn matches_time_bounds(
         }
     }
     if let Some(u) = until {
-        if ts > u {
+        if ts >= u {
             return false;
         }
     }
