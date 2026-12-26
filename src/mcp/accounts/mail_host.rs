@@ -182,6 +182,18 @@ pub fn normalize_recipients_key(to: &[String], cc: &[String]) -> String {
     normalized.join(",")
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ProxyIngMailSearchQuery<'a> {
+    pub mailbox: Option<&'a str>,
+    pub query: Option<&'a str>,
+    pub unread_only: bool,
+    pub subject: Option<&'a str>,
+    pub sender: Option<&'a str>,
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    pub until: Option<chrono::DateTime<chrono::Utc>>,
+    pub limit: usize,
+}
+
 pub trait Mailbox {
     fn ensure_welcome_proxy_ing_mail(&self) -> Result<(), String>;
     fn unread_proxy_ing_mail_count(&self, mailbox: Option<&str>) -> Result<usize, String>;
@@ -192,6 +204,63 @@ pub trait Mailbox {
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ProxyIngMailMessage>, String>;
+    fn search_proxy_ing_mail_messages(
+        &self,
+        filter: &ProxyIngMailSearchQuery<'_>,
+    ) -> Result<Vec<ProxyIngMailMessage>, String> {
+        let mut messages =
+            self.list_proxy_ing_mail_messages(filter.mailbox, filter.query, filter.limit)?;
+        let subject_lower = filter
+            .subject
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let sender_lower = filter
+            .sender
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        messages.retain(|m| {
+            if filter.unread_only && !m.unread {
+                return false;
+            }
+            if let Some(sub) = subject_lower.as_deref() {
+                if !m.subject.to_ascii_lowercase().contains(sub) {
+                    return false;
+                }
+            }
+            if let Some(snd) = sender_lower.as_deref() {
+                let matches_sender = m.from_address.to_ascii_lowercase().contains(snd)
+                    || m.from_name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(snd));
+                if !matches_sender {
+                    return false;
+                }
+            }
+            if filter.since.is_some() || filter.until.is_some() {
+                let Some(ts) = chrono::DateTime::parse_from_rfc3339(m.created_at.trim())
+                    .ok()
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                else {
+                    return false;
+                };
+                if let Some(s) = filter.since {
+                    if ts < s {
+                        return false;
+                    }
+                }
+                if let Some(u) = filter.until {
+                    if ts >= u {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        messages.truncate(filter.limit);
+        Ok(messages)
+    }
     fn get_proxy_ing_mail_message(&self, id: &str) -> Result<Option<ProxyIngMailMessage>, String>;
     fn list_proxy_ing_mail_thread_messages(
         &self,

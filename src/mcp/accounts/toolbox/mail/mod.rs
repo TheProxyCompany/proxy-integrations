@@ -20,7 +20,8 @@ use proxy_node_server::mcp_protocol::{ToolCallResult, ToolDefinition};
 pub use proxy_ing::resolve_proxy_ing_account;
 use proxy_ing::{
     build_proxy_ing_folders, get_proxy_ing_message_payload, matches_proxy_ing_filter,
-    proxy_ing_account_descriptor, search_proxy_ing_messages, targets_only_proxy_ing,
+    parse_search_date_bounds, provider_excludes_proxy_ing, proxy_ing_account_descriptor,
+    search_proxy_ing_messages, targets_only_proxy_ing,
 };
 
 pub const EMAIL_VOICE_GUIDANCE: &str = "Default to a confident peer-to-peer email voice: avoid deferential shrink-words like \"just wanted to\", \"anyway,\", \"no need to reply\", or \"really enjoyed\". Drop unnecessary technical or numeric parentheticals unless required to act (such as an order ID for support). Vary openings and sign-offs naturally (never a Markdown \"- Name\" bullet). Never use em dashes.";
@@ -79,8 +80,8 @@ pub fn tools() -> Vec<ToolDefinition> {
                     "folder": { "type": "string", "description": "Optional folder/mailbox filter (e.g. Inbox, Unread, Sent, Drafts, Archive)." },
                     "mailbox": { "type": "string", "description": "Alias for folder (Inbox, Sent, Drafts, Archive)." },
                     "unread_only": { "type": "boolean", "description": "Only return unread messages." },
-                    "since": { "type": "string", "description": "Optional inclusive ISO-8601 lower bound." },
-                    "until": { "type": "string", "description": "Optional exclusive ISO-8601 upper bound." },
+                    "since": { "type": "string", "description": "Optional inclusive lower bound in RFC3339 / ISO-8601 (e.g. 2026-12-20T00:00:00Z) or date-only YYYY-MM-DD (interpreted as 00:00:00Z)." },
+                    "until": { "type": "string", "description": "Optional exclusive upper bound in RFC3339 / ISO-8601 (e.g. 2026-12-21T00:00:00Z) or date-only YYYY-MM-DD (interpreted as 00:00:00Z)." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
                     "provider": { "type": "string", "enum": provider_enum },
                     "account": { "type": "string", "description": "Optional account selector (e.g. <username>@proxy.ing)." }
@@ -265,14 +266,19 @@ pub async fn handle_list_accounts_with_host(
     args: Value,
     pool: Option<Arc<dyn MailHost>>,
 ) -> ToolCallResult {
-    let local_email = resolve_proxy_ing_account(&pool);
-    let include_proxy = matches_proxy_ing_filter(&args, &local_email);
-    let proxy_account = proxy_ing_account_descriptor(&pool, &local_email);
+    let (local_email, include_proxy) = if provider_excludes_proxy_ing(&args) {
+        (String::new(), false)
+    } else {
+        let email = resolve_proxy_ing_account(&pool);
+        let inc = matches_proxy_ing_filter(&args, &email);
+        (email, inc)
+    };
+    let proxy_account = include_proxy.then(|| proxy_ing_account_descriptor(&pool, &local_email));
 
-    if targets_only_proxy_ing(&args, &local_email) {
+    if include_proxy && targets_only_proxy_ing(&args, &local_email) {
         return ToolCallResult::structured(json!({
             "source": "mail",
-            "accounts": [proxy_account],
+            "accounts": [proxy_account.unwrap()],
             "providers": ["proxy.ing"],
             "errors": [],
         }));
@@ -280,7 +286,7 @@ pub async fn handle_list_accounts_with_host(
 
     match crate::bridge::call_swift_async("mail.list_accounts", &args).await {
         Ok(mut value) => {
-            if include_proxy {
+            if let Some(proxy_account) = proxy_account {
                 if let Some(accounts) = value.get_mut("accounts").and_then(Value::as_array_mut) {
                     accounts.insert(0, proxy_account);
                 }
@@ -291,15 +297,26 @@ pub async fn handle_list_accounts_with_host(
                     }
                 }
             }
+            let warnings = collect_external_warnings(&value);
+            if let Some(obj) = value.as_object_mut() {
+                if !warnings.is_empty() {
+                    obj.insert("warnings".to_string(), json!(warnings));
+                }
+            }
             ToolCallResult::structured(value)
         }
-        Err(err) if include_proxy => ToolCallResult::structured(json!({
-            "source": "mail",
-            "accounts": [proxy_account],
-            "providers": ["proxy.ing"],
-            "errors": external_bridge_error_entries(&args, &err),
-        })),
-        Err(err) => ToolCallResult::error(err.to_string()),
+        Err(err) => {
+            if let Some(proxy_account) = proxy_account {
+                ToolCallResult::structured(json!({
+                    "source": "mail",
+                    "accounts": [proxy_account],
+                    "providers": ["proxy.ing"],
+                    "errors": external_bridge_error_entries(&args, &err),
+                }))
+            } else {
+                ToolCallResult::error(err.to_string())
+            }
+        }
     }
 }
 
@@ -311,21 +328,32 @@ pub async fn handle_list_folders_with_host(
     args: Value,
     pool: Option<Arc<dyn MailHost>>,
 ) -> ToolCallResult {
-    let local_email = resolve_proxy_ing_account(&pool);
-    let include_proxy = matches_proxy_ing_filter(&args, &local_email);
-    let proxy_account = proxy_ing_account_descriptor(&pool, &local_email);
-    let proxy_folders = build_proxy_ing_folders(&pool, &local_email);
-    let proxy_provider_entry = json!({
-        "provider": "proxy.ing",
-        "accounts": [proxy_account],
-        "result": {
-            "succeeded": true,
-            "account": local_email,
-            "folders": proxy_folders,
-        }
-    });
+    let (local_email, include_proxy) = if provider_excludes_proxy_ing(&args) {
+        (String::new(), false)
+    } else {
+        let email = resolve_proxy_ing_account(&pool);
+        let inc = matches_proxy_ing_filter(&args, &email);
+        (email, inc)
+    };
+    let proxy_result = if include_proxy {
+        let proxy_account = proxy_ing_account_descriptor(&pool, &local_email);
+        let proxy_folders = build_proxy_ing_folders(&pool, &local_email);
+        let proxy_provider_entry = json!({
+            "provider": "proxy.ing",
+            "accounts": [proxy_account],
+            "result": {
+                "succeeded": true,
+                "account": local_email,
+                "folders": proxy_folders,
+            }
+        });
+        Some((proxy_folders, proxy_provider_entry))
+    } else {
+        None
+    };
 
-    if targets_only_proxy_ing(&args, &local_email) {
+    if include_proxy && targets_only_proxy_ing(&args, &local_email) {
+        let (proxy_folders, proxy_provider_entry) = proxy_result.unwrap();
         return ToolCallResult::structured(json!({
             "source": "mail",
             "provider": "proxy.ing",
@@ -340,7 +368,8 @@ pub async fn handle_list_folders_with_host(
         Ok(mut value) => {
             let external_folders =
                 collect_external_items(&value, &["folders", "mailboxes", "labels"]);
-            let combined_folders = if include_proxy {
+            let combined_folders = if let Some((proxy_folders, proxy_provider_entry)) = proxy_result
+            {
                 if let Some(results) = value.get_mut("results").and_then(Value::as_array_mut) {
                     results.insert(0, proxy_provider_entry);
                 }
@@ -350,20 +379,29 @@ pub async fn handle_list_folders_with_host(
             } else {
                 external_folders
             };
+            let warnings = collect_external_warnings(&value);
             if let Some(obj) = value.as_object_mut() {
                 obj.insert("folders".to_string(), json!(combined_folders));
+                if !warnings.is_empty() {
+                    obj.insert("warnings".to_string(), json!(warnings));
+                }
             }
             ToolCallResult::structured(value)
         }
-        Err(err) if include_proxy => ToolCallResult::structured(json!({
-            "source": "mail",
-            "provider": "proxy.ing",
-            "account": local_email,
-            "folders": proxy_folders,
-            "results": [proxy_provider_entry],
-            "errors": external_bridge_error_entries(&args, &err),
-        })),
-        Err(err) => ToolCallResult::error(err.to_string()),
+        Err(err) => {
+            if let Some((proxy_folders, proxy_provider_entry)) = proxy_result {
+                ToolCallResult::structured(json!({
+                    "source": "mail",
+                    "provider": "proxy.ing",
+                    "account": local_email,
+                    "folders": proxy_folders,
+                    "results": [proxy_provider_entry],
+                    "errors": external_bridge_error_entries(&args, &err),
+                }))
+            } else {
+                ToolCallResult::error(err.to_string())
+            }
+        }
     }
 }
 
@@ -375,23 +413,39 @@ pub async fn handle_search_messages_with_host(
     args: Value,
     pool: Option<Arc<dyn MailHost>>,
 ) -> ToolCallResult {
-    let local_email = resolve_proxy_ing_account(&pool);
-    let include_proxy = matches_proxy_ing_filter(&args, &local_email);
-    let proxy_account = proxy_ing_account_descriptor(&pool, &local_email);
-    let (proxy_messages, unread_count) = search_proxy_ing_messages(&pool, &args, &local_email);
-    let proxy_provider_entry = json!({
-        "provider": "proxy.ing",
-        "accounts": [proxy_account],
-        "result": {
-            "succeeded": true,
-            "account": local_email,
-            "unread_count": unread_count,
-            "messages": proxy_messages,
-            "count": proxy_messages.len(),
-        }
-    });
+    let date_bounds = match parse_search_date_bounds(&args) {
+        Ok(bounds) => bounds,
+        Err(message) => return ToolCallResult::error(message),
+    };
+    let (local_email, include_proxy) = if provider_excludes_proxy_ing(&args) {
+        (String::new(), false)
+    } else {
+        let email = resolve_proxy_ing_account(&pool);
+        let inc = matches_proxy_ing_filter(&args, &email);
+        (email, inc)
+    };
+    let proxy_result = if include_proxy {
+        let proxy_account = proxy_ing_account_descriptor(&pool, &local_email);
+        let (proxy_messages, unread_count) =
+            search_proxy_ing_messages(&pool, &args, &local_email, date_bounds);
+        let proxy_provider_entry = json!({
+            "provider": "proxy.ing",
+            "accounts": [proxy_account],
+            "result": {
+                "succeeded": true,
+                "account": local_email,
+                "unread_count": unread_count,
+                "messages": proxy_messages,
+                "count": proxy_messages.len(),
+            }
+        });
+        Some((proxy_messages, unread_count, proxy_provider_entry))
+    } else {
+        None
+    };
 
-    if targets_only_proxy_ing(&args, &local_email) {
+    if include_proxy && targets_only_proxy_ing(&args, &local_email) {
+        let (proxy_messages, unread_count, proxy_provider_entry) = proxy_result.unwrap();
         return ToolCallResult::structured(json!({
             "source": "mail",
             "provider": "proxy.ing",
@@ -411,33 +465,43 @@ pub async fn handle_search_messages_with_host(
                 retain_unread_external_messages(&mut value);
             }
             let external_messages = collect_external_items(&value, &["messages", "threads"]);
-            let combined_messages = if include_proxy {
-                if let Some(results) = value.get_mut("results").and_then(Value::as_array_mut) {
-                    results.insert(0, proxy_provider_entry);
-                }
-                let mut all = proxy_messages;
-                all.extend(external_messages);
-                all
-            } else {
-                external_messages
-            };
+            let combined_messages =
+                if let Some((proxy_messages, _, proxy_provider_entry)) = proxy_result {
+                    if let Some(results) = value.get_mut("results").and_then(Value::as_array_mut) {
+                        results.insert(0, proxy_provider_entry);
+                    }
+                    let mut all = proxy_messages;
+                    all.extend(external_messages);
+                    all
+                } else {
+                    external_messages
+                };
+            let warnings = collect_external_warnings(&value);
             if let Some(obj) = value.as_object_mut() {
                 obj.insert("count".to_string(), json!(combined_messages.len()));
                 obj.insert("messages".to_string(), json!(combined_messages));
+                if !warnings.is_empty() {
+                    obj.insert("warnings".to_string(), json!(warnings));
+                }
             }
             ToolCallResult::structured(value)
         }
-        Err(err) if include_proxy => ToolCallResult::structured(json!({
-            "source": "mail",
-            "provider": "proxy.ing",
-            "account": local_email,
-            "unread_count": unread_count,
-            "messages": proxy_messages,
-            "count": proxy_messages.len(),
-            "results": [proxy_provider_entry],
-            "errors": external_bridge_error_entries(&args, &err),
-        })),
-        Err(err) => ToolCallResult::error(err.to_string()),
+        Err(err) => {
+            if let Some((proxy_messages, unread_count, proxy_provider_entry)) = proxy_result {
+                ToolCallResult::structured(json!({
+                    "source": "mail",
+                    "provider": "proxy.ing",
+                    "account": local_email,
+                    "unread_count": unread_count,
+                    "messages": proxy_messages,
+                    "count": proxy_messages.len(),
+                    "results": [proxy_provider_entry],
+                    "errors": external_bridge_error_entries(&args, &err),
+                }))
+            } else {
+                ToolCallResult::error(err.to_string())
+            }
+        }
     }
 }
 
@@ -607,6 +671,45 @@ fn collect_external_items(value: &Value, candidate_keys: &[&str]) -> Vec<Value> 
         }
     }
     collected
+}
+
+fn collect_external_warnings(value: &Value) -> Vec<Value> {
+    let mut warnings = Vec::new();
+    let mut push_unique = |item: &Value| {
+        if item.as_str().is_some_and(|s| s.trim().is_empty()) {
+            return;
+        }
+        if !warnings.contains(item) {
+            warnings.push(item.clone());
+        }
+    };
+    if let Some(top) = value.get("warnings").and_then(Value::as_array) {
+        for item in top {
+            push_unique(item);
+        }
+    }
+    if let Some(results) = value.get("results").and_then(Value::as_array) {
+        for entry in results {
+            let Some(result_object) = entry.get("result").and_then(Value::as_object) else {
+                continue;
+            };
+            if let Some(result_warnings) = result_object.get("warnings").and_then(Value::as_array) {
+                for item in result_warnings {
+                    push_unique(item);
+                }
+            }
+        }
+    }
+    if let Some(accounts) = value.get("accounts").and_then(Value::as_array) {
+        for account in accounts {
+            if let Some(account_warnings) = account.get("warnings").and_then(Value::as_array) {
+                for item in account_warnings {
+                    push_unique(item);
+                }
+            }
+        }
+    }
+    warnings
 }
 
 fn is_absent_external_mail_bridge_error(err: &crate::IntegrationError) -> bool {
