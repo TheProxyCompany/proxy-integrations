@@ -265,16 +265,16 @@ pub(super) fn search_proxy_ing_messages(
         .clamp(1, 100) as usize;
 
     let messages = db
-        .search_proxy_ing_mail_messages(
-            mailbox_filter,
+        .search_proxy_ing_mail_messages(&crate::mcp::accounts::mail_host::ProxyIngMailSearchQuery {
+            mailbox: mailbox_filter,
             query,
             unread_only,
-            subject_filter.as_deref(),
-            sender_filter.as_deref(),
-            since_ts,
-            until_ts,
+            subject: subject_filter.as_deref(),
+            sender: sender_filter.as_deref(),
+            since: since_ts,
+            until: until_ts,
             limit,
-        )
+        })
         .unwrap_or_default()
         .into_iter()
         .filter(|m| matches_time_bounds(&m.created_at, since_ts, until_ts))
@@ -339,9 +339,7 @@ fn parse_iso_timestamp(raw: &str) -> Option<DateTime<Utc>> {
         let bytes = trimmed.as_bytes();
         if bytes[4] == b'-' && bytes[7] == b'-' {
             if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-                return date
-                    .and_hms_opt(0, 0, 0)
-                    .map(|naive| naive.and_utc());
+                return date.and_hms_opt(0, 0, 0).map(|naive| naive.and_utc());
             }
         }
     }
