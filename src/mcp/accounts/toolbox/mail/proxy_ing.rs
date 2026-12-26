@@ -265,23 +265,18 @@ pub(super) fn search_proxy_ing_messages(
         .clamp(1, 100) as usize;
 
     let messages = db
-        .list_proxy_ing_mail_messages(mailbox_filter, query, limit.saturating_mul(2).min(200))
+        .search_proxy_ing_mail_messages(
+            mailbox_filter,
+            query,
+            unread_only,
+            subject_filter.as_deref(),
+            sender_filter.as_deref(),
+            since_ts,
+            until_ts,
+            limit,
+        )
         .unwrap_or_default()
         .into_iter()
-        .filter(|m| !unread_only || m.unread)
-        .filter(|m| {
-            subject_filter
-                .as_ref()
-                .is_none_or(|sub| m.subject.to_ascii_lowercase().contains(sub))
-        })
-        .filter(|m| {
-            sender_filter.as_ref().is_none_or(|snd| {
-                m.from_address.to_ascii_lowercase().contains(snd)
-                    || m.from_name
-                        .as_deref()
-                        .is_some_and(|n| n.to_ascii_lowercase().contains(snd))
-            })
-        })
         .filter(|m| matches_time_bounds(&m.created_at, since_ts, until_ts))
         .take(limit)
         .map(|m| serialize_mcp_mail_message(&m, local_email))

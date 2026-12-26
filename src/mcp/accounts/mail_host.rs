@@ -192,6 +192,67 @@ pub trait Mailbox {
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ProxyIngMailMessage>, String>;
+    fn search_proxy_ing_mail_messages(
+        &self,
+        mailbox: Option<&str>,
+        query: Option<&str>,
+        unread_only: bool,
+        subject: Option<&str>,
+        sender: Option<&str>,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        until: Option<chrono::DateTime<chrono::Utc>>,
+        limit: usize,
+    ) -> Result<Vec<ProxyIngMailMessage>, String> {
+        let mut messages = self.list_proxy_ing_mail_messages(mailbox, query, limit)?;
+        let subject_lower = subject
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let sender_lower = sender
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        messages.retain(|m| {
+            if unread_only && !m.unread {
+                return false;
+            }
+            if let Some(sub) = subject_lower.as_deref() {
+                if !m.subject.to_ascii_lowercase().contains(sub) {
+                    return false;
+                }
+            }
+            if let Some(snd) = sender_lower.as_deref() {
+                let matches_sender = m.from_address.to_ascii_lowercase().contains(snd)
+                    || m.from_name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(snd));
+                if !matches_sender {
+                    return false;
+                }
+            }
+            if since.is_some() || until.is_some() {
+                let Some(ts) = chrono::DateTime::parse_from_rfc3339(m.created_at.trim())
+                    .ok()
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                else {
+                    return false;
+                };
+                if let Some(s) = since {
+                    if ts < s {
+                        return false;
+                    }
+                }
+                if let Some(u) = until {
+                    if ts >= u {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        messages.truncate(limit);
+        Ok(messages)
+    }
     fn get_proxy_ing_mail_message(&self, id: &str) -> Result<Option<ProxyIngMailMessage>, String>;
     fn list_proxy_ing_mail_thread_messages(
         &self,
