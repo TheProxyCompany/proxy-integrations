@@ -78,12 +78,16 @@ fn extract_email_address(raw: &str) -> String {
     trimmed.to_ascii_lowercase()
 }
 
+pub(super) fn provider_excludes_proxy_ing(args: &Value) -> bool {
+    args.get("provider")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|lower| !lower.is_empty() && lower != "proxy.ing" && lower != "proxying")
+}
+
 pub(super) fn matches_proxy_ing_filter(args: &Value, local_email: &str) -> bool {
-    if let Some(provider) = args.get("provider").and_then(Value::as_str) {
-        let lower = provider.trim().to_ascii_lowercase();
-        if !lower.is_empty() && lower != "proxy.ing" && lower != "proxying" {
-            return false;
-        }
+    if provider_excludes_proxy_ing(args) {
+        return false;
     }
     if let Some(selector) = explicit_account_selector(args) {
         let lower = extract_email_address(selector);
