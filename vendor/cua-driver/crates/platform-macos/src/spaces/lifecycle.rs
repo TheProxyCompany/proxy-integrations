@@ -125,12 +125,16 @@ pub(super) fn session_keys_match(lhs: &str, rhs: &str) -> bool {
     !a.is_empty() && a == b
 }
 
+pub(super) fn is_own_pid(pid: i32) -> bool {
+    pid == std::process::id() as i32
+}
+
 pub(super) fn extract_owner_pid(session_key: Option<&str>) -> Option<i32> {
     let raw = strip_runtime_session_prefix(session_key?);
     let (_, after) = raw.split_once("proxy-harness-")?;
     let digits: String = after.chars().take_while(|ch| ch.is_ascii_digit()).collect();
     let pid = digits.parse::<i32>().ok()?;
-    (pid > 0 && pid != std::process::id() as i32).then_some(pid)
+    (pid > 0 && !is_own_pid(pid)).then_some(pid)
 }
 
 pub(super) fn is_pid_alive(pid: i32) -> bool {
@@ -142,6 +146,14 @@ pub(super) fn is_pid_alive(pid: i32) -> bool {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn complete_snapshot() -> Result<super::ManagedSpacesSnapshot, SpaceError> {
+    let snapshot = SpaceManager::list_spaces(None);
+    snapshot
+        .available
+        .then_some(snapshot)
+        .ok_or(SpaceError::Unavailable)
 }
 
 pub(super) fn create_virtual_display_space(
@@ -164,7 +176,7 @@ pub(super) fn create_virtual_display_space(
     // session and matches the requested geometry; otherwise tear down every
     // existing virtual display (evacuating windows to the primary desktop)
     // before allocating a new CGVirtualDisplay.
-    let initial_snap = SpaceManager::list_spaces(None);
+    let initial_snap = complete_snapshot()?;
     let existing_sids: Vec<u64> = {
         let mut reg = registry()
             .lock()
@@ -217,7 +229,7 @@ pub(super) fn create_virtual_display_space(
             reg.session_spaces.retain(|_, bound_sid| *bound_sid != sid);
             reg.virtual_spaces.remove(&sid);
         }
-        SpaceManager::list_spaces(None)
+        complete_snapshot()?
     };
     let known: std::collections::HashSet<String> = before
         .displays
@@ -313,7 +325,9 @@ pub(super) fn create_virtual_display_space(
     let deadline = Instant::now() + Duration::from_millis(800);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
-        let snap = SpaceManager::list_spaces(None);
+        let Ok(snap) = complete_snapshot() else {
+            continue;
+        };
         if let Some(d) = snap
             .displays
             .iter()
@@ -401,7 +415,12 @@ pub(super) fn create_fullscreen_window_space(
     opts: &CreateSpaceOptions,
 ) -> Result<CreatedSpaceInfo, SpaceError> {
     let win = resolve_target_window(opts.window_id, opts.pid, opts.app_name.as_deref())?;
-    let before_ids: std::collections::HashSet<u64> = SpaceManager::list_spaces(None)
+    if is_own_pid(win.pid) {
+        return Err(SpaceError::InvalidTarget(
+            "Refusing to enter FullScreen on Cua Driver's own process window.".to_owned(),
+        ));
+    }
+    let before_ids: std::collections::HashSet<u64> = complete_snapshot()?
         .displays
         .into_iter()
         .flat_map(|d| d.spaces.into_iter().map(|s| s.space_id))
@@ -415,7 +434,9 @@ pub(super) fn create_fullscreen_window_space(
     let deadline = Instant::now() + Duration::from_millis(1600);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
-        let snap = SpaceManager::list_spaces(None);
+        let Ok(snap) = complete_snapshot() else {
+            continue;
+        };
         for d in &snap.displays {
             if let Some(s) = d.spaces.iter().find(|s| {
                 !before_ids.contains(&s.space_id) || s.fullscreen_window_id == Some(win.window_id)
@@ -441,7 +462,7 @@ pub(super) fn create_fullscreen_window_space(
 pub(super) fn create_mission_control_desktop_space(
     opts: &CreateSpaceOptions,
 ) -> Result<CreatedSpaceInfo, SpaceError> {
-    let before: std::collections::HashSet<u64> = SpaceManager::list_spaces(None)
+    let before: std::collections::HashSet<u64> = complete_snapshot()?
         .displays
         .into_iter()
         .flat_map(|d| d.spaces.into_iter().map(|s| s.space_id))
@@ -476,7 +497,7 @@ pub(super) fn create_mission_control_desktop_space(
     }
     std::thread::sleep(Duration::from_millis(350));
     if pressed {
-        let snap = SpaceManager::list_spaces(None);
+        let snap = complete_snapshot()?;
         for d in &snap.displays {
             if let Some(s) = d.spaces.iter().find(|s| !before.contains(&s.space_id)) {
                 return Ok(CreatedSpaceInfo {
@@ -506,6 +527,10 @@ fn with_ax_window<T>(
         ax_get_window_id, copy_ax_windows_including, AXUIElementCreateApplication,
         AXUIElementSetMessagingTimeout,
     };
+    // Self-targeted AX calls synchronously reenter AppKit on the calling thread.
+    if is_own_pid(pid) {
+        return None;
+    }
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
@@ -552,22 +577,6 @@ pub(super) fn set_ax_window_frame(
 
 pub(super) fn set_ax_window_position(pid: i32, wid: u32, x: f64, y: f64) -> bool {
     set_ax_window_frame(pid, wid, x, y, None)
-}
-
-pub(super) fn set_ax_window_size(pid: i32, wid: u32, w: f64, h: f64) -> bool {
-    use crate::ax::bindings::{kAXValueCGSizeType, AXUIElementSetAttributeValue, AXValueCreate};
-    with_ax_window(pid, wid, |win| unsafe {
-        let mut sz = core_graphics::geometry::CGSize::new(w, h);
-        let val = AXValueCreate(kAXValueCGSizeType, &mut sz as *mut _ as *const c_void);
-        if val.is_null() {
-            return false;
-        }
-        let attr = CFString::new("AXSize");
-        let ok = AXUIElementSetAttributeValue(win, attr.as_concrete_TypeRef(), val as _) == 0;
-        CFRelease(val as _);
-        ok
-    })
-    .unwrap_or(false)
 }
 
 pub(super) fn get_ax_window_fullscreen(pid: i32, wid: u32) -> Option<bool> {
@@ -730,12 +739,17 @@ pub(super) fn poll_active_space(target: u64, timeout_ms: u64) -> bool {
 pub(super) fn poll_space_absent(space_id: u64, timeout_ms: u64) -> bool {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while Instant::now() < deadline {
-        let exists = SpaceManager::list_spaces(None)
+        let snapshot = SpaceManager::list_spaces(None);
+        let exists = snapshot
             .displays
             .iter()
             .flat_map(|d| d.spaces.iter())
             .any(|s| s.space_id == space_id);
-        if !exists {
+        let has_desktop = snapshot
+            .displays
+            .iter()
+            .any(|d| !d.is_virtual_agent_display && d.spaces.iter().any(|s| s.raw_type == 0));
+        if snapshot.available && has_desktop && !exists {
             return true;
         }
         std::thread::sleep(Duration::from_millis(25));

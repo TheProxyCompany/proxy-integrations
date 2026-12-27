@@ -249,70 +249,69 @@ pub(super) fn parse_display_spaces(
         .and_then(|cs| cf_dict_u64(&cs, "id64").or_else(|| cf_dict_u64(&cs, "ManagedSpaceID")));
 
     let mut spaces = Vec::new();
-    if let Some(s_arr) = cf_dict_array(&d_dict, "Spaces") {
-        for (idx, s_item) in s_arr.iter().enumerate() {
-            let s_ptr = *s_item;
-            if unsafe { CFGetTypeID(s_ptr) } != dict_tid {
-                continue;
-            }
-            let s_dict: CFDictionary<*const c_void, *const c_void> =
-                unsafe { CFDictionary::wrap_under_get_rule(s_ptr as _) };
-            let Some(space_id) =
-                cf_dict_u64(&s_dict, "id64").or_else(|| cf_dict_u64(&s_dict, "ManagedSpaceID"))
-            else {
-                continue;
-            };
-            let raw_type = cf_dict_i64(&s_dict, "type").unwrap_or(0);
-            let vinfo = vmap.get(&space_id);
-            let space_type = if vinfo.is_some() {
-                "virtual_display"
-            } else {
-                match raw_type {
-                    0 => "desktop",
-                    4 => "fullscreen",
-                    5 => "tiled",
-                    _ => "system",
-                }
-            }
-            .to_owned();
-            let fs_wid = cf_dict_u64(&s_dict, "fs_wid").and_then(|v| u32::try_from(v).ok());
-            let fs_pid = cf_dict_i64(&s_dict, "pid").and_then(|v| i32::try_from(v).ok());
-            let fs_app = extract_tile_app_name(&s_dict);
-            let wins: Vec<SpaceWindowSummary> = all_wins
-                .iter()
-                .filter(|w| {
-                    w.pid != own_pid
-                        && w.space_ids
-                            .as_deref()
-                            .is_some_and(|ids| ids.contains(&space_id))
-                })
-                .map(|w| SpaceWindowSummary {
-                    window_id: w.window_id,
-                    pid: w.pid,
-                    app_name: w.app_name.clone(),
-                    title: w.title.clone(),
-                    space_ids: w.space_ids.clone().unwrap_or_default(),
-                })
-                .collect();
-            let window_ids = wins.iter().map(|w| w.window_id).collect();
-            spaces.push(SpaceInfo {
-                space_id,
-                index: idx + 1,
-                display_id: display_id.clone(),
-                space_type,
-                raw_type,
-                active: active_space_id == Some(space_id),
-                current_on_display: current_space_id == Some(space_id),
-                agent_created: vinfo.is_some(),
-                label: vinfo.and_then(|(_, l)| l.clone()),
-                virtual_display_id: vinfo.map(|(id, _)| *id),
-                fullscreen_window_id: fs_wid,
-                fullscreen_pid: fs_pid,
-                fullscreen_app_name: fs_app,
-                window_ids,
-                windows: wins,
-            });
+    let s_arr = cf_dict_array(&d_dict, "Spaces")?;
+    for (idx, s_item) in s_arr.iter().enumerate() {
+        let s_ptr = *s_item;
+        if unsafe { CFGetTypeID(s_ptr) } != dict_tid {
+            return None;
         }
+        let s_dict: CFDictionary<*const c_void, *const c_void> =
+            unsafe { CFDictionary::wrap_under_get_rule(s_ptr as _) };
+        let space_id =
+            cf_dict_u64(&s_dict, "id64").or_else(|| cf_dict_u64(&s_dict, "ManagedSpaceID"))?;
+        let raw_type = cf_dict_i64(&s_dict, "type")?;
+        let vinfo = vmap.get(&space_id);
+        let space_type = if vinfo.is_some() {
+            "virtual_display"
+        } else {
+            match raw_type {
+                0 => "desktop",
+                4 => "fullscreen",
+                5 => "tiled",
+                _ => "system",
+            }
+        }
+        .to_owned();
+        let fs_wid = cf_dict_u64(&s_dict, "fs_wid").and_then(|v| u32::try_from(v).ok());
+        let fs_pid = cf_dict_i64(&s_dict, "pid").and_then(|v| i32::try_from(v).ok());
+        let fs_app = extract_tile_app_name(&s_dict);
+        let wins: Vec<SpaceWindowSummary> = all_wins
+            .iter()
+            .filter(|w| {
+                w.pid != own_pid
+                    && w.space_ids
+                        .as_deref()
+                        .is_some_and(|ids| ids.contains(&space_id))
+            })
+            .map(|w| SpaceWindowSummary {
+                window_id: w.window_id,
+                pid: w.pid,
+                app_name: w.app_name.clone(),
+                title: w.title.clone(),
+                space_ids: w.space_ids.clone().unwrap_or_default(),
+            })
+            .collect();
+        let window_ids = wins.iter().map(|w| w.window_id).collect();
+        spaces.push(SpaceInfo {
+            space_id,
+            index: idx + 1,
+            display_id: display_id.clone(),
+            space_type,
+            raw_type,
+            active: active_space_id == Some(space_id),
+            current_on_display: current_space_id == Some(space_id),
+            agent_created: vinfo.is_some(),
+            label: vinfo.and_then(|(_, l)| l.clone()),
+            virtual_display_id: vinfo.map(|(id, _)| *id),
+            fullscreen_window_id: fs_wid,
+            fullscreen_pid: fs_pid,
+            fullscreen_app_name: fs_app,
+            window_ids,
+            windows: wins,
+        });
+    }
+    if spaces.is_empty() {
+        return None;
     }
     let is_virtual = spaces.iter().any(|s| s.agent_created);
     Some(DisplaySpacesInfo {
