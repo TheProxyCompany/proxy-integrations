@@ -182,6 +182,77 @@ pub fn normalize_recipients_key(to: &[String], cc: &[String]) -> String {
     normalized.join(",")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MailTimestamp {
+    epoch_secs: i64,
+    frac_digits: String,
+}
+
+impl MailTimestamp {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if let Some(ts) = Self::parse_rfc3339(trimmed) {
+            return Some(ts);
+        }
+        if trimmed.len() == 10 && trimmed.is_ascii() {
+            let bytes = trimmed.as_bytes();
+            if bytes[4] == b'-'
+                && bytes[7] == b'-'
+                && [0, 1, 2, 3, 5, 6, 8, 9]
+                    .into_iter()
+                    .all(|i| bytes[i].is_ascii_digit())
+            {
+                if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+                    return date.and_hms_opt(0, 0, 0).map(|naive| Self {
+                        epoch_secs: naive.and_utc().timestamp(),
+                        frac_digits: String::new(),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    pub fn matches_bounds(&self, since: Option<&Self>, until: Option<&Self>) -> bool {
+        if let Some(s) = since {
+            if self < s {
+                return false;
+            }
+        }
+        if let Some(u) = until {
+            if self >= u {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn parse_rfc3339(trimmed: &str) -> Option<Self> {
+        if !trimmed.is_ascii() {
+            return None;
+        }
+        let dt = chrono::DateTime::parse_from_rfc3339(trimmed).ok()?;
+        if dt.timestamp_subsec_nanos() >= 1_000_000_000 {
+            return None;
+        }
+        let bytes = trimmed.as_bytes();
+        let frac_digits = if bytes.get(19) == Some(&b'.') {
+            let after_dot = &trimmed[20..];
+            let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if frac_len == 0 {
+                return None;
+            }
+            after_dot[..frac_len].trim_end_matches('0').to_string()
+        } else {
+            String::new()
+        };
+        Some(Self {
+            epoch_secs: dt.timestamp(),
+            frac_digits,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProxyIngMailSearchQuery<'a> {
     pub mailbox: Option<&'a str>,
@@ -189,8 +260,8 @@ pub struct ProxyIngMailSearchQuery<'a> {
     pub unread_only: bool,
     pub subject: Option<&'a str>,
     pub sender: Option<&'a str>,
-    pub since: Option<chrono::DateTime<chrono::Utc>>,
-    pub until: Option<chrono::DateTime<chrono::Utc>>,
+    pub since: Option<MailTimestamp>,
+    pub until: Option<MailTimestamp>,
     pub limit: usize,
 }
 
@@ -239,21 +310,11 @@ pub trait Mailbox {
                 }
             }
             if filter.since.is_some() || filter.until.is_some() {
-                let Some(ts) = chrono::DateTime::parse_from_rfc3339(m.created_at.trim())
-                    .ok()
-                    .map(|dt| dt.with_timezone(&chrono::Utc))
-                else {
+                let Some(ts) = MailTimestamp::parse(&m.created_at) else {
                     return false;
                 };
-                if let Some(s) = filter.since {
-                    if ts < s {
-                        return false;
-                    }
-                }
-                if let Some(u) = filter.until {
-                    if ts >= u {
-                        return false;
-                    }
+                if !ts.matches_bounds(filter.since.as_ref(), filter.until.as_ref()) {
+                    return false;
                 }
             }
             true
