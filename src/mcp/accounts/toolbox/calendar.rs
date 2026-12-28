@@ -1,8 +1,48 @@
 #[allow(unused_imports)]
 use crate::ToolCallResultExt as _;
-use serde_json::{json, Value};
+use std::sync::Arc;
 
-use proxy_node_server::mcp_protocol::{ToolCallResult, ToolDefinition};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use proxy_node_server::mcp_protocol::{ToolCallResult, ToolCaller, ToolDefinition};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CalendarCreateEventRequest {
+    pub title: String,
+    pub start: String,
+    pub end: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attendees: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
+
+pub fn staged_calendar_sha256(request: &CalendarCreateEventRequest) -> Result<String, String> {
+    let encoded = serde_json::to_vec(request).map_err(|error| error.to_string())?;
+    Ok(hex::encode(Sha256::digest(encoded)))
+}
+
+#[async_trait]
+pub trait CalendarApprovalHost: Send + Sync {
+    async fn propose_calendar_event(
+        self: Arc<Self>,
+        request: CalendarCreateEventRequest,
+        caller: ToolCaller,
+        agent: Option<String>,
+        seat: Option<String>,
+    ) -> Result<Value, String>;
+}
 
 pub fn tools() -> Vec<ToolDefinition> {
     vec![
@@ -122,8 +162,76 @@ pub async fn handle_search_events(args: Value) -> ToolCallResult {
     call_local_bridge("calendar.search_events", args).await
 }
 
-pub async fn handle_create_event(args: Value) -> ToolCallResult {
-    call_local_bridge("calendar.create_event", args).await
+pub async fn deliver_calendar_create_event(
+    request: &CalendarCreateEventRequest,
+) -> Result<Value, String> {
+    let args = serde_json::to_value(request).map_err(|error| error.to_string())?;
+    let result = crate::bridge::call_swift_async("calendar.create_event", &args)
+        .await
+        .map_err(|error| error.to_string())?;
+    let provider_errors: Vec<&str> = result["errors"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["error"].as_str().map(str::trim))
+                .filter(|msg| !msg.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !provider_errors.is_empty() {
+        return Err(format!(
+            "Calendar provider reported errors: {}",
+            provider_errors.join("; ")
+        ));
+    }
+    let confirmed = result["results"].as_array().is_some_and(|entries| {
+        !entries.is_empty()
+            && entries.iter().all(|entry| {
+                entry["result"]["succeeded"] == true
+                    && request
+                        .provider
+                        .as_deref()
+                        .is_none_or(|p| entry["provider"].as_str() == Some(p))
+            })
+    });
+    if !confirmed {
+        return Err("The calendar provider did not confirm event creation".into());
+    }
+    Ok(result)
+}
+
+pub async fn handle_create_event(
+    args: Value,
+    host: Option<Arc<dyn CalendarApprovalHost>>,
+    caller: ToolCaller,
+    agent_id: Option<String>,
+    participant_id: Option<String>,
+) -> ToolCallResult {
+    let request: CalendarCreateEventRequest = match serde_json::from_value(args) {
+        Ok(req) => req,
+        Err(error) => return ToolCallResult::error(format!("Invalid calendar_create_event arguments: {error}")),
+    };
+    if request.title.trim().is_empty()
+        || request.start.trim().is_empty()
+        || request.end.trim().is_empty()
+    {
+        return ToolCallResult::error(
+            "calendar_create_event requires non-empty title, start, and end".to_string(),
+        );
+    }
+    let Some(host) = host else {
+        return ToolCallResult::error(
+            "calendar_create_event requires an approval host".to_string(),
+        );
+    };
+    match host
+        .propose_calendar_event(request, caller, agent_id, participant_id)
+        .await
+    {
+        Ok(value) => ToolCallResult::structured(value),
+        Err(error) => ToolCallResult::error(error),
+    }
 }
 
 fn write_annotations() -> Value {
