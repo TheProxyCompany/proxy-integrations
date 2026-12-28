@@ -112,15 +112,15 @@ fn mail_calendar_and_messages_surfaces_enforce_symmetric_read_only_seat_grants()
     }
 }
 
+type RecordedCalendarCall = (
+    CalendarCreateEventRequest,
+    ToolCaller,
+    Option<String>,
+    Option<String>,
+);
+
 struct RecordingCalendarHost {
-    calls: Mutex<
-        Vec<(
-            CalendarCreateEventRequest,
-            ToolCaller,
-            Option<String>,
-            Option<String>,
-        )>,
-    >,
+    calls: Mutex<Vec<RecordedCalendarCall>>,
 }
 
 #[async_trait]
