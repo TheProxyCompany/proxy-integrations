@@ -53,8 +53,14 @@ pub async fn handle_calendar_tool_call(
         "calendar_list_events" => toolbox::calendar::handle_list_events(args).await,
         "calendar_search_events" => toolbox::calendar::handle_search_events(args).await,
         "calendar_create_event" => {
-            toolbox::calendar::handle_create_event(args, host, call.caller, agent_id, participant_id)
-                .await
+            toolbox::calendar::handle_create_event(
+                args,
+                host,
+                call.caller,
+                agent_id,
+                participant_id,
+            )
+            .await
         }
         _ => ToolCallResult::error(format!("Unknown calendar tool: {}", call.name)),
     }

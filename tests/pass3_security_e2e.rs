@@ -56,9 +56,18 @@ fn mail_calendar_and_messages_surfaces_enforce_symmetric_read_only_seat_grants()
         "mail_update_draft",
         "mail_delete_draft",
     ] {
-        assert!(!mail.grant_allows(ToolGrant::Seat, denied), "Seat must not call {denied}");
-        assert!(!mail.grant_allows(ToolGrant::Writer, denied), "Writer must not call {denied}");
-        assert!(mail.grant_allows(ToolGrant::Full, denied), "Full must still call {denied}");
+        assert!(
+            !mail.grant_allows(ToolGrant::Seat, denied),
+            "Seat must not call {denied}"
+        );
+        assert!(
+            !mail.grant_allows(ToolGrant::Writer, denied),
+            "Writer must not call {denied}"
+        );
+        assert!(
+            mail.grant_allows(ToolGrant::Full, denied),
+            "Full must still call {denied}"
+        );
     }
     for read_tool in [
         "mail_list_accounts",
@@ -66,7 +75,10 @@ fn mail_calendar_and_messages_surfaces_enforce_symmetric_read_only_seat_grants()
         "mail_search_messages",
         "mail_get_message",
     ] {
-        assert!(mail.grant_allows(ToolGrant::Seat, read_tool), "Seat should read {read_tool}");
+        assert!(
+            mail.grant_allows(ToolGrant::Seat, read_tool),
+            "Seat should read {read_tool}"
+        );
     }
 
     assert!(!calendar.grant_allows(ToolGrant::Seat, "calendar_create_event"));
@@ -78,7 +90,10 @@ fn mail_calendar_and_messages_surfaces_enforce_symmetric_read_only_seat_grants()
         "calendar_list_events",
         "calendar_search_events",
     ] {
-        assert!(calendar.grant_allows(ToolGrant::Seat, read_tool), "Seat should read {read_tool}");
+        assert!(
+            calendar.grant_allows(ToolGrant::Seat, read_tool),
+            "Seat should read {read_tool}"
+        );
     }
 
     assert!(!messages.grant_allows(ToolGrant::Seat, "messages_send"));
@@ -90,12 +105,22 @@ fn mail_calendar_and_messages_surfaces_enforce_symmetric_read_only_seat_grants()
         "messages_get_recent",
         "messages_search",
     ] {
-        assert!(messages.grant_allows(ToolGrant::Seat, read_tool), "Seat should read {read_tool}");
+        assert!(
+            messages.grant_allows(ToolGrant::Seat, read_tool),
+            "Seat should read {read_tool}"
+        );
     }
 }
 
 struct RecordingCalendarHost {
-    calls: Mutex<Vec<(CalendarCreateEventRequest, ToolCaller, Option<String>, Option<String>)>>,
+    calls: Mutex<
+        Vec<(
+            CalendarCreateEventRequest,
+            ToolCaller,
+            Option<String>,
+            Option<String>,
+        )>,
+    >,
 }
 
 #[async_trait]
@@ -213,7 +238,8 @@ fn messages_send_rejects_hardlinks_and_enforces_review_to_send_sha256_integrity(
         .unwrap_err()
         .to_string();
     assert!(
-        hardlink_err.contains("cannot be a hardlinked file; copy it to a standalone file and retry"),
+        hardlink_err
+            .contains("cannot be a hardlinked file; copy it to a standalone file and retry"),
         "unexpected hardlink error: {hardlink_err}"
     );
     std::fs::remove_file(&alias).unwrap();
@@ -275,8 +301,14 @@ fn messages_send_rejects_hardlinks_and_enforces_review_to_send_sha256_integrity(
             Ok(())
         })
         .unwrap();
-    assert!(receipt.success, "expected confirmed send receipt: {receipt:?}");
-    assert_eq!(receipt.attachment.as_ref().unwrap().size_bytes, png_a.len() as u64);
+    assert!(
+        receipt.success,
+        "expected confirmed send receipt: {receipt:?}"
+    );
+    assert_eq!(
+        receipt.attachment.as_ref().unwrap().size_bytes,
+        png_a.len() as u64
+    );
     assert_eq!(*delivered_bytes.lock().unwrap(), png_a);
 
     // 3. Tampering with the snapshot on disk aborts before invoking the runner.
@@ -294,5 +326,8 @@ fn messages_send_rejects_hardlinks_and_enforces_review_to_send_sha256_integrity(
         tamper_err.contains("Attachment differs from the reviewed copy"),
         "unexpected tamper error: {tamper_err}"
     );
-    assert!(!*runner_called.lock().unwrap(), "runner must not run on digest mismatch");
+    assert!(
+        !*runner_called.lock().unwrap(),
+        "runner must not run on digest mismatch"
+    );
 }

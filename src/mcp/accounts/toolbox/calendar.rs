@@ -210,7 +210,11 @@ pub async fn handle_create_event(
 ) -> ToolCallResult {
     let request: CalendarCreateEventRequest = match serde_json::from_value(args) {
         Ok(req) => req,
-        Err(error) => return ToolCallResult::error(format!("Invalid calendar_create_event arguments: {error}")),
+        Err(error) => {
+            return ToolCallResult::error(format!(
+                "Invalid calendar_create_event arguments: {error}"
+            ))
+        }
     };
     if request.title.trim().is_empty()
         || request.start.trim().is_empty()

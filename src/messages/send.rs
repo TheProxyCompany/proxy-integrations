@@ -182,15 +182,13 @@ impl MessagesStore {
         mut runner: impl FnMut(&str, &str, &str) -> Result<(), String>,
     ) -> Result<SendReceipt, MessagesError> {
         let staged = match (&request.attachment, source) {
-            (Some(attachment), Some((path, digest))) => {
-                Some(super::attachment::stage_reviewed(
-                    &self.path,
-                    path,
-                    &attachment.filename,
-                    &attachment.mime_type,
-                    digest,
-                )?)
-            }
+            (Some(attachment), Some((path, digest))) => Some(super::attachment::stage_reviewed(
+                &self.path,
+                path,
+                &attachment.filename,
+                &attachment.mime_type,
+                digest,
+            )?),
             (None, None) => None,
             _ => {
                 return Err(MessagesError::InvalidArgument(
