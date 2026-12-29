@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use crate::apps;
 use crate::ax::bindings::{
-    copy_bool_attr, copy_string_attr, focused_element_of_pid, is_attribute_settable,
+    copy_string_attr, focused_element_of_pid, has_attribute_name, is_attribute_settable,
     kAXErrorSuccess, set_string_attr, AXUIElementRef,
 };
 use crate::focus_guard;
@@ -1144,7 +1144,7 @@ pub(super) fn is_webkit_web_element(pid: i32, element: AXUIElementRef) -> bool {
     matches!(
         bundle_id_of(pid).as_str(),
         "com.apple.Safari" | "com.apple.SafariTechnologyPreview"
-    ) || unsafe { copy_bool_attr(element, "AXPerformsOwnTextStitching") }.is_some()
+    ) || unsafe { has_attribute_name(element, "AXPerformsOwnTextStitching") }
 }
 
 /// Focus a web input and wait briefly for `AXFocused` to settle.
