@@ -183,6 +183,7 @@ impl MessagesStore {
     ) -> Result<SendReceipt, MessagesError> {
         let staged = match (&request.attachment, source) {
             (Some(attachment), Some((path, digest))) => Some(super::attachment::stage_reviewed(
+                &self.path,
                 path,
                 &attachment.filename,
                 &attachment.mime_type,
