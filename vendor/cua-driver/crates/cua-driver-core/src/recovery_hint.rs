@@ -519,7 +519,7 @@ static RULES: &[Rule] = &[
     Rule {
         codes: &["write_value_unconfirmed"],
         build: |c| {
-            RecoveryHint::new("The field holds a value that differs from the request. Inspect it with page or the AX tree before retrying. Do not append with type_text.").call(c.read_window())
+            RecoveryHint::new("The field value could not be confirmed. Inspect it with page or the AX tree before retrying. Do not append with type_text.").call(c.read_window())
         },
     },
     Rule {

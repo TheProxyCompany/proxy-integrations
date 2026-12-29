@@ -315,7 +315,14 @@ impl Tool for SetValueTool {
             }
             Ok(Err(e)) => match e.downcast::<UnconfirmedValue>() {
                 Ok(mismatch) => {
-                    ToolResult::error(mismatch.to_string()).with_structured(serde_json::json!({
+                    let message = match &mismatch.observed {
+                        Some(value) => format!(
+                            "The field shows {value:?}; the requested value was {:?}.",
+                            mismatch.requested
+                        ),
+                        None => mismatch.to_string(),
+                    };
+                    ToolResult::error(message).with_structured(serde_json::json!({
                         "code": "write_value_unconfirmed", "path": "ax", "surface": "web",
                         "verified": false, "effect": "unverifiable",
                         "observed": mismatch.observed, "requested": mismatch.requested,
@@ -527,9 +534,9 @@ fn apply_verification_label(outcome: &mut SetValueOutcome) {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("The field shows {observed:?}; the requested value was {requested:?}.")]
+#[error("The field could not be read after the write.")]
 struct UnconfirmedValue {
-    observed: String,
+    observed: Option<String>,
     requested: String,
 }
 
@@ -621,25 +628,28 @@ fn set_value_blocking(
                     numeric_target.is_some(),
                 );
                 let mut rejected = write_not_applied(verified, changed);
-                if web && is_text_input && !secure && verified == Some(false) && !value.is_empty() {
-                    if let Some(observed) = after {
-                        let req_has_alnum = value.contains(char::is_alphanumeric);
-                        let obs_has_alnum = observed.contains(char::is_alphanumeric);
-                        let same_alnum = req_has_alnum
-                            && obs_has_alnum
+                if web && is_text_input && !secure && verified != Some(true) {
+                    if let Some(observed) = &after {
+                        let has_content = value.contains(char::is_alphanumeric);
+                        if observed.is_empty()
+                            || (has_content && !observed.contains(char::is_alphanumeric))
+                        {
+                            rejected = true;
+                        } else if has_content
                             && observed
                                 .chars()
                                 .filter(|c| c.is_alphanumeric())
-                                .eq(value.chars().filter(|c| c.is_alphanumeric()));
-                        if observed.is_empty() || (req_has_alnum && !obs_has_alnum) {
-                            rejected = true;
-                        } else if !rejected || same_alnum {
-                            return Err(UnconfirmedValue {
-                                observed,
-                                requested: value.to_owned(),
-                            }
-                            .into());
+                                .eq(value.chars().filter(|c| c.is_alphanumeric()))
+                        {
+                            rejected = false;
                         }
+                    }
+                    if !rejected {
+                        return Err(UnconfirmedValue {
+                            observed: after,
+                            requested: value.to_owned(),
+                        }
+                        .into());
                     }
                 }
                 if !rejected || retries == 0 {
