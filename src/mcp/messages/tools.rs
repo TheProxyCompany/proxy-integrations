@@ -206,18 +206,13 @@ fn attachment_tool_result(mut value: Value) -> ToolCallResult {
         .get("truncated")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let is_image = mime_type
-        .as_deref()
-        .is_some_and(|m| m.starts_with("image/"));
-
-    if is_image && !truncated {
-        if let Some(data) = value
-            .as_object_mut()
-            .and_then(|obj| obj.remove("base64"))
-            .and_then(|v| v.as_str().map(str::to_string))
-            .filter(|s| !s.is_empty())
+    if let Some(mime_type) = mime_type.filter(|m| !truncated && m.starts_with("image/")) {
+        if let Some(Value::String(data)) =
+            value.as_object_mut().and_then(|obj| obj.remove("base64"))
         {
-            let mime_type = mime_type.unwrap_or_else(|| "image/png".to_string());
+            if data.is_empty() {
+                return ToolCallResult::structured(value);
+            }
             let text = value.to_string();
             return ToolCallResult {
                 content: vec![

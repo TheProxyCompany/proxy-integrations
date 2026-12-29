@@ -418,16 +418,47 @@ impl MessagesStore {
             ));
         }
         let conn = self.open()?;
-        let attachment = attachment_by_id(&conn, attachment_id)?
+        let mut attachment = attachment_by_id(&conn, attachment_id)?
             .ok_or_else(|| MessagesError::InvalidArgument("attachment not found".to_string()))?;
         let max_bytes = inline_limit.unwrap_or(MAX_INLINE_ATTACHMENT_BYTES);
         let (base64, truncated) = match attachment.path.as_deref().filter(|_| attachment.exists) {
             Some(path) if attachment.size_bytes <= max_bytes as u64 => {
-                let bytes = std::fs::read(path)?;
-                (
-                    Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
-                    false,
-                )
+                let mut bytes = std::fs::read(path)?;
+                let name = attachment.filename.as_deref().unwrap_or_default();
+                if let Some((converted, ext, mime)) =
+                    proxy_node_server::image::normalize_image_bounded(
+                        &bytes,
+                        name,
+                        attachment.mime_type.as_deref().unwrap_or_default(),
+                        max_bytes,
+                    )
+                    .map_err(MessagesError::InvalidArgument)?
+                {
+                    // The path still points to the original Messages file, not the inline copy.
+                    if !name.is_empty() {
+                        attachment.filename = Some(
+                            Path::new(name)
+                                .with_extension(ext)
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                    }
+                    attachment.mime_type = Some(mime.into());
+                    attachment.uti = Some(
+                        if ext == "png" {
+                            "public.png"
+                        } else {
+                            "public.jpeg"
+                        }
+                        .into(),
+                    );
+                    bytes = converted;
+                }
+                attachment.size_bytes = bytes.len() as u64;
+                let truncated = bytes.len() > max_bytes;
+                let payload =
+                    (!truncated).then(|| base64::engine::general_purpose::STANDARD.encode(bytes));
+                (payload, truncated)
             }
             Some(_) => (None, true),
             None => (None, false),
