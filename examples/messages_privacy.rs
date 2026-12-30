@@ -1,11 +1,14 @@
 //! End-to-end privacy stall exercise. Run with `cargo run --example messages_privacy` on macOS.
 //! A child process in a synthetic app bundle uses an isolated HOME and a FIFO
-//! instead of the approvals file. No real contacts, Messages or capture API.
+//! instead of the approvals file. The live AX check requires an accessible
+//! window. No window titles or tree contents are logged.
+#[cfg(target_os = "macos")]
+const STORE_TIMEOUT: &str = "The Messages or Contacts store did not respond within 3 seconds. A macOS permissions service (tccd) or a pending system prompt may be delaying access. Try again shortly.";
+#[cfg(target_os = "macos")]
+const CONSENT_TIMEOUT: &str = "direct_capture_consent_timeout: screen capture skipped. Reading ScreenCaptureApprovals.plist did not finish in time. A macOS privacy service (replayd or tccd) or a pending system prompt may be delaying access. The accessibility tree is unaffected.";
 #[cfg(target_os = "macos")]
 fn main() {
-    use platform_macos::capture_consent::{
-        capture_blocked_reason, CONSENT_REQUIRED_CODE, CONSENT_TIMEOUT_CODE,
-    };
+    use platform_macos::capture_consent::{capture_blocked_reason, CONSENT_REQUIRED_CODE};
     use proxy_integrations::messages::{MessageQuery, MessagesStore};
     use std::{
         fs,
@@ -57,6 +60,7 @@ fn main() {
         .unwrap()
         .starts_with(home.join("Fixture.app").canonicalize().unwrap()));
     let app = home.join("Fixture.app").canonicalize().unwrap();
+    worker_failures();
     let messages = thread::spawn(move || {
         let db = home.join("chat.db");
         let conn = rusqlite::Connection::open(&db).unwrap();
@@ -141,26 +145,21 @@ fn main() {
             scope.spawn(|| {
                 begin.wait();
                 let error = capture_blocked_reason().unwrap();
-                assert!(
-                    error.contains(CONSENT_TIMEOUT_CODE) && !error.contains("permissions grant")
-                );
+                assert_eq!(error, CONSENT_TIMEOUT);
             });
         }
     });
     println!("Eight consent callers released in {:?}", start.elapsed());
     assert!(start.elapsed() < Duration::from_secs(2));
+    tokio::runtime::Runtime::new().unwrap().block_on(live_ax());
     thread::sleep(Duration::from_secs(11));
     let start = Instant::now();
-    assert!(capture_blocked_reason()
-        .unwrap()
-        .contains(CONSENT_TIMEOUT_CODE));
+    assert_eq!(capture_blocked_reason().as_deref(), Some(CONSENT_TIMEOUT));
     assert!(start.elapsed() < Duration::from_millis(100));
     fs::write(&plist, b"late unknown").unwrap();
     fs::remove_file(&plist).unwrap();
     thread::sleep(Duration::from_millis(100));
-    assert!(capture_blocked_reason()
-        .unwrap()
-        .contains(CONSENT_TIMEOUT_CODE));
+    assert_eq!(capture_blocked_reason().as_deref(), Some(CONSENT_TIMEOUT));
     thread::sleep(Duration::from_secs(11));
     assert!(capture_blocked_reason()
         .unwrap()
@@ -258,8 +257,12 @@ fn contacts_burst(store: proxy_integrations::messages::MessagesStore) {
         for task in burst {
             let response = task.await.unwrap();
             assert_eq!(response.is_error, Some(true));
-            let text = serde_json::to_string(&response).unwrap();
-            assert!(text.contains("tccd") && !text.contains("Full Disk Access"));
+            let [proxy_node_server::mcp_protocol::ToolContent::Text { text }] =
+                response.content.as_slice()
+            else {
+                panic!("expected one tool error")
+            };
+            assert_eq!(text, STORE_TIMEOUT);
         }
         println!("Eight Contacts callers released in {:?}", start.elapsed());
         assert!(start.elapsed() < Duration::from_secs(5));
@@ -310,12 +313,7 @@ fn store_stall(healthy: proxy_integrations::messages::MessagesStore) {
     let reviewed = prepare(&healthy).unwrap();
     let timed_out = |error: MessagesError| {
         assert!(matches!(error, MessagesError::StoreTimedOut));
-        let text = error.to_string();
-        assert!(
-            text.contains("store did not respond")
-                && text.contains("tccd")
-                && !text.contains("Full Disk Access")
-        );
+        assert_eq!(error.to_string(), STORE_TIMEOUT);
     };
     let start = Instant::now();
     thread::scope(|scope| {
@@ -358,4 +356,79 @@ fn store_stall(healthy: proxy_integrations::messages::MessagesStore) {
     }).unwrap();
     assert!(receipt.success);
     println!("Store access, preparation and mock delivery recovered");
+}
+
+#[cfg(target_os = "macos")]
+fn worker_failures() {
+    use platform_macos::capture_consent::{ConsentProbeGate, ConsentState, ProbeError};
+    use proxy_integrations::messages::OpenGate;
+    use std::{
+        sync::LazyLock,
+        time::{Duration, Instant},
+    };
+    static STORE: LazyLock<OpenGate> = LazyLock::new(OpenGate::default);
+    static CONSENT: LazyLock<ConsentProbeGate> = LazyLock::new(ConsentProbeGate::default);
+    let panic =
+        std::panic::catch_unwind(|| STORE.run(|| panic!("synthetic store panic"))).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"synthetic store panic"));
+    let start = Instant::now();
+    assert_eq!(STORE.run(|| 42).unwrap(), 42);
+    assert!(start.elapsed() < Duration::from_millis(50));
+    println!("Store recovered from panic in {:?}", start.elapsed());
+    assert_eq!(
+        CONSENT.check(|| panic!("synthetic consent panic")),
+        Err(ProbeError::WorkerPanicked)
+    );
+    let start = Instant::now();
+    assert_eq!(
+        CONSENT.check(|| ConsentState::Missing),
+        Ok(ConsentState::Missing)
+    );
+    assert!(start.elapsed() < Duration::from_millis(50));
+    println!("Consent recovered from panic in {:?}", start.elapsed());
+}
+
+#[cfg(target_os = "macos")]
+async fn live_ax() {
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    let tools = platform_macos::register_tools();
+    let list = tools
+        .invoke("list_windows", json!({"on_screen_only": true}))
+        .await;
+    let data = list.structured_content.expect("window list unavailable");
+    let windows = data["windows"].as_array().expect("window list required");
+    for window in windows.iter().take(5) {
+        let args = json!({
+            "pid": window["pid"],
+            "window_id": window["window_id"],
+            "max_elements": 12,
+            "timeout_ms": 800,
+            "include_screenshot": true,
+            "include_accessibility_tree": true
+        });
+        let start = Instant::now();
+        let response = tools.invoke("get_window_state", args).await;
+        let elapsed = start.elapsed();
+        if response.is_error == Some(true) {
+            continue;
+        }
+        let Some(state) = response.structured_content else {
+            continue;
+        };
+        let count = state["element_count"].as_u64().unwrap_or_default();
+        if count == 0 {
+            continue;
+        }
+        assert!(state["tree_markdown"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()));
+        assert!(elapsed < Duration::from_secs(2));
+        assert_eq!(state["screenshot_frame_valid"], false);
+        assert_eq!(state["screenshot_error"]["code"], "px_capture_unavailable");
+        assert_eq!(state["screenshot_error"]["reason"], CONSENT_TIMEOUT);
+        println!("Live get_window_state: {count} AX nodes in {elapsed:?}, exact px_capture_unavailable reason verified");
+        return;
+    }
+    panic!("No accessible on-screen window returned a live AX tree");
 }

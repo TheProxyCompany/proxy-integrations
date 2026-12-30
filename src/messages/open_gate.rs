@@ -17,9 +17,15 @@ enum State {
     Cooling(Instant),
 }
 
-pub(crate) struct OpenGate {
+pub struct OpenGate {
     state: Mutex<State>,
     changed: Condvar,
+}
+
+impl Default for OpenGate {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl OpenGate {
@@ -30,7 +36,7 @@ impl OpenGate {
         }
     }
 
-    pub(crate) fn run<T: Send + 'static>(
+    pub fn run<T: Send + 'static>(
         &'static self,
         read: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, MessagesError> {
@@ -56,7 +62,7 @@ impl OpenGate {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
                 let mut state = self.state.lock().unwrap();
                 let now = Instant::now();
-                *state = if now >= deadline || result.is_err() {
+                *state = if now >= deadline {
                     State::Cooling(now + COOLDOWN)
                 } else {
                     State::Ready

@@ -26,7 +26,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Machine-readable code carried in the capture error.
@@ -46,17 +46,37 @@ const PRE_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const BREAKER_COOLDOWN: Duration = Duration::from_secs(10);
 pub const CONSENT_TIMEOUT_CODE: &str = "direct_capture_consent_timeout";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeError {
+    Timeout,
+    WorkerPanicked,
+    SpawnFailed(std::io::ErrorKind),
+}
+
+type Outcome = Result<ConsentState, ProbeError>;
+
+struct Attempt {
+    end: Instant,
+    result: OnceLock<Outcome>,
+}
+
 enum Probe {
     Idle,
-    Reading(Instant),
+    Reading(Arc<Attempt>),
     MissingUntil(Instant),
     CoolingUntil(Instant),
 }
 
-struct ConsentProbeGate {
+pub struct ConsentProbeGate {
     recorded: AtomicBool,
     probe: Mutex<Probe>,
     changed: Condvar,
+}
+
+impl Default for ConsentProbeGate {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ConsentProbeGate {
@@ -68,60 +88,70 @@ impl ConsentProbeGate {
         }
     }
 
-    fn check(
-        &'static self,
-        read: impl FnOnce() -> ConsentState + Send + 'static,
-    ) -> Result<ConsentState, ()> {
+    pub fn check(&'static self, read: impl FnOnce() -> ConsentState + Send + 'static) -> Outcome {
         let mut probe = self.probe.lock().unwrap();
-        let mut read = Some(read);
+        if self.recorded.load(Ordering::Relaxed) {
+            return Ok(ConsentState::Recorded);
+        }
+        let now = Instant::now();
+        let attempt = match &*probe {
+            Probe::Reading(active) => Arc::clone(active),
+            Probe::CoolingUntil(end) if now < *end => return Err(ProbeError::Timeout),
+            Probe::MissingUntil(end) if now < *end => return Ok(ConsentState::Missing),
+            _ => {
+                let attempt = Arc::new(Attempt {
+                    end: now + PRE_READ_TIMEOUT,
+                    result: OnceLock::new(),
+                });
+                let worker = Arc::clone(&attempt);
+                std::thread::Builder::new()
+                    .name("cua-consent-plist-read".into())
+                    .spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+                            .map_err(|_| ProbeError::WorkerPanicked);
+                        self.finish(worker, result);
+                    })
+                    .map_err(|error| ProbeError::SpawnFailed(error.kind()))?;
+                *probe = Probe::Reading(Arc::clone(&attempt));
+                attempt
+            }
+        };
+        // A retry may start before a waiter wakes. Return only this attempt's outcome.
         loop {
-            if self.recorded.load(Ordering::Relaxed) {
-                return Ok(ConsentState::Recorded);
+            if let Some(result) = attempt.result.get() {
+                return *result;
             }
             let now = Instant::now();
-            match *probe {
-                // An expired read remains the sole reader until its syscall
-                // returns. New callers see the expired deadline and never wait.
-                Probe::Reading(end) => {
-                    if now >= end {
-                        return Err(());
-                    }
-                    probe = self.changed.wait_timeout(probe, end - now).unwrap().0;
-                }
-                Probe::CoolingUntil(end) if now < end => return Err(()),
-                Probe::MissingUntil(end) if now < end => return Ok(ConsentState::Missing),
-                _ => {
-                    let read = read.take().ok_or(())?;
-                    let end = now + PRE_READ_TIMEOUT;
-                    *probe = Probe::Reading(end);
-                    if std::thread::Builder::new()
-                        .name("cua-consent-plist-read".into())
-                        .spawn(move || {
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
-                            let mut probe = self.probe.lock().unwrap();
-                            let now = Instant::now();
-                            *probe = match result {
-                                Err(_) => Probe::CoolingUntil(now + BREAKER_COOLDOWN),
-                                Ok(_) if now >= end => Probe::CoolingUntil(now + BREAKER_COOLDOWN),
-                                Ok(ConsentState::Missing) => {
-                                    Probe::MissingUntil(now + NEGATIVE_RECHECK)
-                                }
-                                Ok(ConsentState::Recorded | ConsentState::Unknown) => {
-                                    self.recorded.store(true, Ordering::Relaxed);
-                                    Probe::Idle
-                                }
-                            };
-                            self.changed.notify_all();
-                        })
-                        .is_err()
-                    {
-                        *probe = Probe::CoolingUntil(now + BREAKER_COOLDOWN);
-                        return Err(());
-                    }
-                }
+            if now >= attempt.end {
+                return Err(ProbeError::Timeout);
             }
+            probe = self
+                .changed
+                .wait_timeout(probe, attempt.end - now)
+                .unwrap()
+                .0;
         }
+    }
+
+    fn finish(&self, attempt: Arc<Attempt>, result: Outcome) {
+        let mut probe = self.probe.lock().unwrap();
+        let now = Instant::now();
+        let result = if now >= attempt.end {
+            Err(ProbeError::Timeout)
+        } else {
+            result
+        };
+        *probe = match result {
+            Err(ProbeError::Timeout) => Probe::CoolingUntil(now + BREAKER_COOLDOWN),
+            Err(_) => Probe::Idle,
+            Ok(ConsentState::Missing) => Probe::MissingUntil(now + NEGATIVE_RECHECK),
+            Ok(ConsentState::Recorded | ConsentState::Unknown) => {
+                self.recorded.store(true, Ordering::Relaxed);
+                Probe::Idle
+            }
+        };
+        let _ = attempt.result.set(result);
+        self.changed.notify_all();
     }
 }
 
@@ -149,7 +179,9 @@ pub fn capture_blocked_reason() -> Option<String> {
     )) {
         Ok(ConsentState::Recorded | ConsentState::Unknown) => None,
         Ok(ConsentState::Missing) => Some(blocked_message(&bundle)),
-        Err(()) => Some(format!("{CONSENT_TIMEOUT_CODE}: screen capture skipped. Reading ScreenCaptureApprovals.plist did not finish in time. A macOS privacy service (replayd or tccd) or a pending system prompt may be delaying access. The accessibility tree is unaffected.")),
+        Err(ProbeError::WorkerPanicked) => Some("direct_capture_consent_worker_failed: screen capture skipped. The consent reader panicked. Try again.".into()),
+        Err(ProbeError::SpawnFailed(kind)) => Some(format!("direct_capture_consent_worker_failed: screen capture skipped. Could not start the consent reader ({kind}). Try again.")),
+        Err(ProbeError::Timeout) => Some(format!("{CONSENT_TIMEOUT_CODE}: screen capture skipped. Reading ScreenCaptureApprovals.plist did not finish in time. A macOS privacy service (replayd or tccd) or a pending system prompt may be delaying access. The accessibility tree is unaffected.")),
     }
 }
 
@@ -169,7 +201,7 @@ fn blocked_message(bundle: &Path) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConsentState {
+pub enum ConsentState {
     Recorded,
     Missing,
     /// The file exists but could not be read or parsed: do not block on a

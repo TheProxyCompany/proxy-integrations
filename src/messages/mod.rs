@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub(crate) mod open_gate;
+pub use open_gate::OpenGate;
 mod queries;
 use queries::{attachment_by_id, participants_by_chat, query_messages};
 mod attachment;
@@ -25,7 +26,7 @@ const MENTION_KEY: &[u8] = b"__kIMMentionConfirmedMention";
 
 #[derive(Debug, Error)]
 pub enum MessagesError {
-    #[error("The Messages or Contacts store did not respond within 3 seconds. A macOS privacy service (tccd) or a pending system prompt may be delaying access. Try again shortly.")]
+    #[error("The Messages or Contacts store did not respond within 3 seconds. A macOS permissions service (tccd) or a pending system prompt may be delaying access. Try again shortly.")]
     StoreTimedOut,
     #[error("Could not start the Messages access worker: {0}")]
     Worker(std::io::Error),
