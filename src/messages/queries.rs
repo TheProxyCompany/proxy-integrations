@@ -101,7 +101,7 @@ fn push_text_match(sql: &mut String, values: &mut Vec<SqlValue>, term: &str) {
         " OR INSTR(PROXY_CASEFOLD(COALESCE(m.subject, '')), ?) > 0",
         " OR INSTR(COALESCE(m.subject, ''), ?) > 0",
         " OR (COALESCE(m.text, '') = ''",
-        " AND (INSTR(PROXY_CASEFOLD(CAST(m.attributedBody AS TEXT)), ?) > 0",
+        " AND (INSTR(PROXY_ATTRIBUTED_CASEFOLD(m.attributedBody), ?) > 0",
         " OR INSTR(CAST(m.attributedBody AS TEXT), ?) > 0)))",
     ));
     for value in [
@@ -117,7 +117,12 @@ fn push_text_match(sql: &mut String, values: &mut Vec<SqlValue>, term: &str) {
 }
 
 fn push_page(sql: &mut String, values: &mut Vec<SqlValue>, limit: usize, offset: usize) {
-    sql.push_str(" ORDER BY CAST(m.date AS INTEGER) DESC, m.ROWID DESC LIMIT ? OFFSET ?");
+    // Historical databases mix Apple seconds and nanoseconds in m.date.
+    // Normalize like the since/until filters before ordering.
+    let ordered_date = normalized_date_sql("m.date");
+    sql.push_str(&format!(
+        " ORDER BY {ordered_date} DESC, m.ROWID DESC LIMIT ? OFFSET ?"
+    ));
     values.push(SqlValue::Integer(limit as i64));
     values.push(SqlValue::Integer(offset as i64));
 }

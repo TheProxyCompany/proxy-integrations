@@ -587,3 +587,57 @@ fn search_surfaces_schema_errors_instead_of_an_empty_list() {
         "schema error should name the missing column, got: {text}"
     );
 }
+
+#[test]
+fn search_folds_typedstream_text_not_its_framing() {
+    let (_dir, store) = search_dataset(2, &[], None);
+    let dir_path = store.path().to_path_buf();
+    let conn = Connection::open(&dir_path).unwrap();
+    // 64 and 65 UTF-8 bytes: the length tag is 0x40 ('@') then 0x41 ('A').
+    // Folding the raw blob made the ASCII tag a letter before the sigma and
+    // flipped its Unicode lowercase to final sigma.
+    let long = format!("Σ {}", "x".repeat(62));
+    let short = format!("Σ {}", "x".repeat(61));
+    conn.execute(
+        "UPDATE message SET text = NULL, attributedBody = ?1 WHERE ROWID = 1",
+        params![attributed(&long)],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE message SET text = NULL, attributedBody = ?1 WHERE ROWID = 2",
+        params![attributed(&short)],
+    )
+    .unwrap();
+    drop(conn);
+
+    for query in ["σ xx", "Σ xx"] {
+        let matches = store.search(query, search_query(10, 0)).unwrap();
+        let guids: HashSet<_> = matches.into_iter().map(|message| message.guid).collect();
+        assert_eq!(
+            guids,
+            HashSet::from(["g1".to_string(), "g2".to_string()]),
+            "query {query} should match both typedstream lengths"
+        );
+    }
+}
+
+#[test]
+fn search_orders_mixed_date_units_newest_first() {
+    let (_dir, store) = search_dataset(2, &[1, 2], None);
+    let dir_path = store.path().to_path_buf();
+    let conn = Connection::open(&dir_path).unwrap();
+    // Row 1 stores Apple seconds (700,000,000s ~ 2022); row 2 stores
+    // nanoseconds (6e17ns ~ 2019). Row 1 is newer after normalization.
+    conn.execute("UPDATE message SET date = 700000000 WHERE ROWID = 1", [])
+        .unwrap();
+    conn.execute(
+        "UPDATE message SET date = 600000000000000000 WHERE ROWID = 2",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let matches = store.search("dinner", search_query(10, 0)).unwrap();
+    let guids: Vec<_> = matches.into_iter().map(|message| message.guid).collect();
+    assert_eq!(guids, vec!["g1".to_string(), "g2".to_string()]);
+}

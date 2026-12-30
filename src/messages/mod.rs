@@ -479,18 +479,39 @@ impl MessagesStore {
         // SQLite's built-in LOWER folds ASCII only. Search prefilters in SQL and
         // confirms in Rust with Unicode lowercase, so the prefilter folds with
         // the same rule to avoid dropping non-ASCII matches.
+        let fold = |ctx: &rusqlite::functions::Context<'_>| {
+            let folded = match ctx.get_raw(0) {
+                SqlValueRef::Null => String::new(),
+                SqlValueRef::Text(bytes) | SqlValueRef::Blob(bytes) => {
+                    String::from_utf8_lossy(bytes).to_lowercase()
+                }
+                SqlValueRef::Integer(value) => value.to_string(),
+                SqlValueRef::Real(value) => value.to_string(),
+            };
+            Ok(folded)
+        };
         conn.create_scalar_function(
             "PROXY_CASEFOLD",
             1,
             FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            fold,
+        )?;
+        // Typedstream blobs carry framing bytes around the message string, and
+        // Unicode lowercase is context sensitive (a letter before a capital
+        // sigma changes the fold). Decode the body first, then fold exactly the
+        // text that message_matches confirms.
+        conn.create_scalar_function(
+            "PROXY_ATTRIBUTED_CASEFOLD",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
             |ctx| {
                 let folded = match ctx.get_raw(0) {
-                    SqlValueRef::Null => String::new(),
-                    SqlValueRef::Text(bytes) | SqlValueRef::Blob(bytes) => {
-                        String::from_utf8_lossy(bytes).to_lowercase()
+                    SqlValueRef::Blob(bytes) | SqlValueRef::Text(bytes) => {
+                        extract_attributed_body(bytes)
+                            .map(|text| text.to_lowercase())
+                            .unwrap_or_default()
                     }
-                    SqlValueRef::Integer(value) => value.to_string(),
-                    SqlValueRef::Real(value) => value.to_string(),
+                    _ => String::new(),
                 };
                 Ok(folded)
             },
