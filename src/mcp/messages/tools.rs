@@ -182,19 +182,41 @@ where
         .unwrap_or_else(ToolCallResult::error)
 }
 
+/// Cap on Messages store calls that may sit inside the kernel at once.
+/// Opening chat.db or the address book without Full Disk Access blocks in
+/// TCC, and every blocked call pins a tokio blocking thread for good.
+static MESSAGES_BLOCKING_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// How long a Messages tool call waits for its blocking worker before
+/// reporting the access error instead of hanging the caller.
+const MESSAGES_BLOCKING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn messages_access_blocked() -> String {
+    "Messages is blocked because macOS denied access to chat.db. Grant Proxy Full Disk Access in System Settings > Privacy & Security > Full Disk Access, then restart Proxy.".to_string()
+}
+
 async fn blocking_store_value<T, F>(operation: F) -> Result<Value, String>
 where
     T: serde::Serialize + Send + 'static,
     F: FnOnce(MessagesStore) -> Result<T, crate::messages::MessagesError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
+    let permit = MESSAGES_BLOCKING_PERMITS
+        .try_acquire()
+        .map_err(|_| messages_access_blocked())?;
+    let join = tokio::task::spawn_blocking(move || {
+        // The permit rides inside the blocking closure, so a caller timeout
+        // never frees a slot while this thread is still stuck in the kernel.
+        let _permit = permit;
         let store = MessagesStore::default_for_current_user()?;
         operation(store)
-    })
-    .await
-    .map_err(|error| format!("Messages worker failed: {error}"))
-    .and_then(|result| result.map_err(|error| error.to_string()))
-    .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
+    });
+    match tokio::time::timeout(MESSAGES_BLOCKING_TIMEOUT, join).await {
+        Ok(joined) => joined
+            .map_err(|error| format!("Messages worker failed: {error}"))
+            .and_then(|result| result.map_err(|error| error.to_string()))
+            .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string())),
+        Err(_) => Err(messages_access_blocked()),
+    }
 }
 
 fn attachment_tool_result(mut value: Value) -> ToolCallResult {
