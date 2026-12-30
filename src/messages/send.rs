@@ -186,7 +186,6 @@ impl MessagesStore {
                 "The reviewed attachment is unavailable".into(),
             ));
         }
-        let conn = self.open()?;
         let staged = request
             .attachment
             .as_ref()
@@ -201,6 +200,7 @@ impl MessagesStore {
                 )
             })
             .transpose()?;
+        let conn = self.open()?;
         let target = &request.target;
         let chat_guid = match &target {
             Target::Chat { guid, .. } => Some(guid.clone()),
