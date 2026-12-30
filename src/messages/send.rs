@@ -15,7 +15,15 @@ use super::{MessagesError, MessagesStore};
 
 const MAX_TEXT_CHARS: usize = 10_000;
 const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Text rows settle within a second or two once Messages records them.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+/// A file has to be uploaded before Messages settles the row, so the window
+/// starts at a minute and grows with the payload. A 3.9 MB video gets about two
+/// minutes; the ceiling keeps a stuck send answering instead of hanging.
+const ATTACHMENT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+const UPLOAD_BLOCK_BYTES: u64 = 64 * 1024;
+const UPLOAD_ALLOWANCE_PER_BLOCK: Duration = Duration::from_secs(1);
+const ATTACHMENT_CONFIRM_TIMEOUT_MAX: Duration = Duration::from_secs(240);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 static SEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -64,6 +72,17 @@ pub struct SendReceipt {
     pub attachment_status: &'static str,
     /// `confirmed` when the outgoing row was read back from chat.db, otherwise `unconfirmed`.
     pub delivery_status: &'static str,
+    /// The peer's delivery receipt, which Messages records separately and later.
+    /// `delivered` when the row records a receipt, `accepted` when an iMessage
+    /// was handed off but no receipt has arrived, and `unavailable` when this
+    /// database has no delivery column or the row did not travel over iMessage.
+    /// A receipt is never required for `success`.
+    pub delivery_receipt: &'static str,
+    /// `not_a_link` when the text is not a bare URL, `text_only` when it is and
+    /// no card was sent. Messages' AppleScript `send` takes only file or text,
+    /// so a bare URL reaches the recipient as plain text unless a rendered card
+    /// is attached.
+    pub link_card: &'static str,
     pub message_row_ids: Vec<i64>,
     pub retry_safe: bool,
     pub attachment: Option<SentAttachment>,
@@ -196,6 +215,7 @@ impl MessagesStore {
                 ))
             }
         };
+        let staged_copy = staged.as_ref().map(|(path, _)| path.clone());
         let conn = self.open()?;
         let target = &request.target;
         let chat_guid = match &target {
@@ -219,6 +239,8 @@ impl MessagesStore {
                 "not_requested"
             },
             delivery_status: "unconfirmed",
+            delivery_receipt: "unavailable",
+            link_card: link_card_status(request.text.as_deref()),
             message_row_ids: Vec::new(),
             retry_safe: false,
             attachment: staged.as_ref().map(|(_, receipt)| receipt.clone()),
@@ -262,6 +284,7 @@ impl MessagesStore {
 
         let expect_text = request.text.is_some();
         let expect_attachment = request.attachment.is_some();
+        let window = confirm_window(receipt.attachment.as_ref());
         match confirm(
             &conn,
             target,
@@ -269,7 +292,15 @@ impl MessagesStore {
             request.text.as_deref(),
             receipt.attachment.as_ref(),
         ) {
-            Ok(outcomes) => finalize_receipt(&mut receipt, outcomes),
+            Ok(outcomes) => {
+                let settled = !outcomes.text.is_in_flight() && !outcomes.attachment.is_in_flight();
+                finalize_receipt(&mut receipt, outcomes, window);
+                if settled {
+                    if let Some(path) = staged_copy.as_deref() {
+                        super::attachment::discard_staged(path);
+                    }
+                }
+            }
             Err(error) => {
                 receipt.success = false;
                 receipt.status = "unconfirmed";
@@ -286,6 +317,15 @@ impl MessagesStore {
             }
         }
         Ok(receipt)
+    }
+}
+
+/// Reports whether this text is a bare URL that went out without a card, so a
+/// caller never has to infer it from the message body.
+fn link_card_status(text: Option<&str>) -> &'static str {
+    match text {
+        Some(text) if super::link_card::standalone_url(text).is_some() => "text_only",
+        _ => "not_a_link",
     }
 }
 
@@ -505,18 +545,60 @@ struct OutgoingRow {
     text: Option<String>,
     has_attachments: bool,
     error: i64,
+    is_sent: i64,
+    is_delivered: i64,
+    has_delivery_date: bool,
+    /// The service the row travelled over, empty when the database predates the
+    /// column. Only iMessage records a peer delivery receipt.
+    service: String,
     attachments: Vec<ObservedAttachment>,
     direct_chat: bool,
+}
+
+impl OutgoingRow {
+    /// `is_sent` is the flag that settles the handoff. Messages inserts the
+    /// outgoing row with `is_sent = 0`, so treating `error == 0` alone as sent
+    /// reports a message as sent while it is still in flight, which is how a
+    /// transfer that later fails gets reported as delivered.
+    fn text_state(&self) -> LegState {
+        if self.error != 0 {
+            LegState::Failed
+        } else if self.is_sent == 1 {
+            LegState::Confirmed
+        } else {
+            LegState::Pending
+        }
+    }
+
+    fn delivery_flag(&self) -> i64 {
+        // `date_delivered` can arrive on its own for a row whose `is_delivered`
+        // was never flipped, so either one is a real receipt.
+        if self.is_delivered == 1 || self.has_delivery_date {
+            1
+        } else {
+            self.is_delivered
+        }
+    }
 }
 
 struct ObservedAttachment {
     filename: String,
     mime_type: String,
-    bytes: i64,
     transfer_state: i64,
 }
 
+/// Transfer states Messages records. Only a finished transfer can settle a
+/// send; 6 is the failure every recorded failed send carried.
+const TRANSFER_FAILED: i64 = 6;
+const TRANSFER_FINISHED: [i64; 2] = [0, 5];
+
 impl ObservedAttachment {
+    /// Messages keeps the file name and MIME type when it moves a copy into its
+    /// own store, but `total_bytes` records the representation it transferred.
+    /// An image transcode shrinks that: a live send of a 336,438 byte photo was
+    /// recorded at 256,398 bytes on the same row that imported correctly into
+    /// the store. Matching the recorded size therefore rejected real sends, so
+    /// the name and type identify the file and the size is not a gate.
     fn matches(&self, expected: &SentAttachment) -> bool {
         Path::new(&self.filename)
             .file_name()
@@ -524,16 +606,23 @@ impl ObservedAttachment {
             .is_some_and(|(actual, name)| actual.eq_ignore_ascii_case(name))
             && (self.mime_type.is_empty()
                 || self.mime_type.eq_ignore_ascii_case(expected.mime_type))
-            && (self.bytes <= 0 || self.bytes as u64 == expected.size_bytes)
     }
 
-    fn state(&self, error: i64) -> LegState {
-        if error != 0 || self.transfer_state == 6 {
+    /// A send is confirmed only when no error was recorded, the transfer
+    /// finished, and Messages moved the copy into its own store. Every recorded
+    /// failed send in chat.db kept its original outside path with
+    /// `transfer_state = 6`, and every successful send carries a store path.
+    fn state(&self, row: &OutgoingRow) -> LegState {
+        if row.error != 0 || self.transfer_state == TRANSFER_FAILED {
             LegState::Failed
-        } else if self.filename.contains("/Library/Messages/Attachments/") {
-            LegState::Confirmed
+        } else if row.is_sent != 1 {
+            LegState::Pending
+        } else if !TRANSFER_FINISHED.contains(&self.transfer_state)
+            || !self.filename.contains("/Library/Messages/Attachments/")
+        {
+            LegState::Pending
         } else {
-            LegState::Unknown
+            LegState::Confirmed
         }
     }
 }
@@ -541,8 +630,12 @@ impl ObservedAttachment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LegState {
     NotRequested,
+    /// The row exists and Messages has not finished with it yet: still sending,
+    /// or a file still uploading or importing.
+    Pending,
     Confirmed,
     Failed,
+    /// No single row matched the reviewed payload, so the outcome is not known.
     Unknown,
 }
 
@@ -550,9 +643,33 @@ impl LegState {
     fn as_status(self) -> &'static str {
         match self {
             Self::NotRequested => "not_requested",
+            Self::Pending => "pending",
             Self::Confirmed => "sent",
             Self::Failed => "not_sent",
             Self::Unknown => "unknown",
+        }
+    }
+
+    /// A leg that could still change, so the confirmation loop keeps waiting
+    /// while its bounded window is open.
+    fn is_in_flight(self) -> bool {
+        matches!(self, Self::Pending | Self::Unknown)
+    }
+
+    /// One row can carry several attachments. The row's verdict is the worst of
+    /// them, so a file that failed is never hidden behind one that imported.
+    fn merge(self, other: Self) -> Self {
+        let severity = |state: Self| match state {
+            Self::Failed => 0,
+            Self::Pending => 1,
+            Self::Unknown => 2,
+            Self::Confirmed => 3,
+            Self::NotRequested => 4,
+        };
+        if severity(other) < severity(self) {
+            other
+        } else {
+            self
         }
     }
 }
@@ -561,20 +678,49 @@ struct LegOutcomes {
     text: LegState,
     attachment: LegState,
     row_ids: Vec<i64>,
+    /// Highest observed `is_delivered` across the matched rows. `-1` means this
+    /// Messages database has no delivery column.
+    delivered: i64,
+    /// The service the matched rows travelled over, empty when unknown.
+    service: String,
+}
+
+impl LegOutcomes {
+    fn receipt(&self) -> &'static str {
+        if self.delivered < 0 {
+            "unavailable"
+        } else if self.delivered == 1 {
+            "delivered"
+        } else if self.service.is_empty() || self.service.eq_ignore_ascii_case("iMessage") {
+            "accepted"
+        } else {
+            // Only iMessage records a peer receipt in this database, so a short
+            // message can never produce one and promising "accepted" would imply
+            // a receipt that is not coming.
+            "unavailable"
+        }
+    }
 }
 
 fn unique_leg(
     requested: bool,
-    mut matches: impl Iterator<Item = (i64, LegState)>,
+    matches: impl Iterator<Item = (i64, LegState)>,
     ids: &mut Vec<i64>,
 ) -> LegState {
     if !requested {
         return LegState::NotRequested;
     }
-    match (matches.next(), matches.next()) {
-        (Some((id, state)), None) => {
-            ids.push(id);
-            state
+    let mut by_row: Vec<(i64, LegState)> = Vec::new();
+    for (id, state) in matches {
+        match by_row.iter_mut().find(|(seen, _)| *seen == id) {
+            Some((_, merged)) => *merged = merged.merge(state),
+            None => by_row.push((id, state)),
+        }
+    }
+    match by_row.as_slice() {
+        [(id, state)] => {
+            ids.push(*id);
+            *state
         }
         _ => LegState::Unknown,
     }
@@ -595,34 +741,40 @@ fn leg_outcomes(
                         row.attachments.iter().any(|a| a.matches(expected))
                     }))
         })
-        .map(|row| {
-            (
-                row.row_id,
-                if row.error == 0 {
-                    LegState::Confirmed
-                } else {
-                    LegState::Failed
-                },
-            )
-        });
-    let text = unique_leg(text.is_some(), text_matches, &mut ids);
+        .map(|row| (row.row_id, row.text_state()));
+    let text_state = unique_leg(text.is_some(), text_matches, &mut ids);
     let attachment_matches = rows.iter().flat_map(|row| {
         row.attachments
             .iter()
             .filter(move |a| attachment.is_some_and(|expected| a.matches(expected)))
-            .map(move |a| (row.row_id, a.state(row.error)))
+            .map(move |a| (row.row_id, a.state(row)))
     });
-    let attachment = unique_leg(attachment.is_some(), attachment_matches, &mut ids);
+    let attachment_state = unique_leg(attachment.is_some(), attachment_matches, &mut ids);
     ids.sort_unstable();
     ids.dedup();
+    let delivered = rows
+        .iter()
+        .filter(|row| ids.contains(&row.row_id))
+        .map(OutgoingRow::delivery_flag)
+        .max()
+        .unwrap_or(-1);
+    let service = rows
+        .iter()
+        .filter(|row| ids.contains(&row.row_id))
+        .map(|row| row.service.as_str())
+        .find(|service| !service.is_empty())
+        .unwrap_or_default()
+        .to_string();
     LegOutcomes {
-        text,
-        attachment,
+        text: text_state,
+        attachment: attachment_state,
         row_ids: ids,
+        delivered,
+        service,
     }
 }
 
-fn mark_unconfirmed(receipt: &mut SendReceipt, partial: bool) {
+fn mark_unconfirmed(receipt: &mut SendReceipt, partial: bool, window: Duration) {
     receipt.success = false;
     receipt.delivery_status = "unconfirmed";
     receipt.status = if partial {
@@ -632,11 +784,12 @@ fn mark_unconfirmed(receipt: &mut SendReceipt, partial: bool) {
     };
     receipt.error = Some(format!(
         "Messages accepted the send, but delivery was not confirmed within {}s. Check Messages before sending again.",
-        CONFIRM_TIMEOUT.as_secs()
+        window.as_secs()
     ));
 }
 
-fn finalize_receipt(receipt: &mut SendReceipt, outcomes: LegOutcomes) {
+fn finalize_receipt(receipt: &mut SendReceipt, outcomes: LegOutcomes, window: Duration) {
+    receipt.delivery_receipt = outcomes.receipt();
     receipt.message_row_ids = outcomes.row_ids;
     receipt.text_status = outcomes.text.as_status();
     receipt.attachment_status = outcomes.attachment.as_status();
@@ -644,20 +797,21 @@ fn finalize_receipt(receipt: &mut SendReceipt, outcomes: LegOutcomes) {
     let legs = [outcomes.text, outcomes.attachment];
     let any_confirmed = legs.contains(&LegState::Confirmed);
     let any_failed = legs.contains(&LegState::Failed);
-    let any_unknown = legs.contains(&LegState::Unknown);
+    // A queued or still-uploading leg has not reached a verdict either.
+    let any_unsettled = legs.iter().any(|leg| leg.is_in_flight());
 
-    if any_confirmed && !any_failed && !any_unknown {
+    if any_confirmed && !any_failed && !any_unsettled {
         receipt.success = true;
         receipt.status = "sent";
         receipt.delivery_status = "confirmed";
     } else if !any_failed {
-        mark_unconfirmed(receipt, any_confirmed);
+        mark_unconfirmed(receipt, any_confirmed, window);
     } else {
         receipt.success = false;
         receipt.delivery_status = "unconfirmed";
         receipt.status = if any_confirmed {
             "partial_failure"
-        } else if any_unknown {
+        } else if any_unsettled {
             "unconfirmed"
         } else {
             "not_sent"
@@ -678,9 +832,23 @@ fn latest_message_row_id(conn: &Connection) -> Result<i64, MessagesError> {
     )
 }
 
+/// How long to wait for one send to settle. Text gets the short window; a file
+/// gets the base window plus a second per 64 KiB uploaded, up to the ceiling.
+fn confirm_window(attachment: Option<&SentAttachment>) -> Duration {
+    let Some(attachment) = attachment else {
+        return CONFIRM_TIMEOUT;
+    };
+    let blocks = attachment.size_bytes.div_ceil(UPLOAD_BLOCK_BYTES);
+    let allowance =
+        UPLOAD_ALLOWANCE_PER_BLOCK.saturating_mul(u32::try_from(blocks).unwrap_or(u32::MAX));
+    ATTACHMENT_CONFIRM_TIMEOUT
+        .saturating_add(allowance)
+        .min(ATTACHMENT_CONFIRM_TIMEOUT_MAX)
+}
+
 /// Reads chat.db until the outgoing rows for this send (including a real
-/// attachment row when an attachment was sent) appear in the target chat, a
-/// send error is recorded, or the confirmation window closes.
+/// attachment row when an attachment was sent) reach a verdict, or the
+/// confirmation window closes.
 fn confirm(
     conn: &Connection,
     target: &Target,
@@ -688,16 +856,18 @@ fn confirm(
     expected_text: Option<&str>,
     expected_attachment: Option<&SentAttachment>,
 ) -> Result<LegOutcomes, MessagesError> {
-    let deadline = Instant::now() + CONFIRM_TIMEOUT;
+    let window = confirm_window(expected_attachment);
+    let deadline = Instant::now() + window;
     loop {
         let mut rows = outgoing_row_details_since(conn, target, baseline)?;
         if matches!(target, Target::Participant(_)) {
             rows.retain(|row| row.direct_chat);
         }
         let outcomes = leg_outcomes(&rows, expected_text, expected_attachment);
-        if (outcomes.text != LegState::Unknown && outcomes.attachment != LegState::Unknown)
-            || Instant::now() >= deadline
-        {
+        if !outcomes.text.is_in_flight() && !outcomes.attachment.is_in_flight() {
+            return Ok(outcomes);
+        }
+        if Instant::now() >= deadline {
             return Ok(outcomes);
         }
         std::thread::sleep(POLL_INTERVAL);
@@ -714,6 +884,31 @@ fn outgoing_row_details_since(
     } else {
         "NULL"
     };
+    // Older databases predate these columns. Defaulting `is_sent` to 1 keeps the
+    // old behaviour of trusting a row that exists; `is_delivered` to -1 reports
+    // the receipt as unavailable instead of inventing "not delivered".
+    let is_sent = if super::has_column(conn, "message", "is_sent") {
+        "COALESCE(m.is_sent,1)"
+    } else {
+        "1"
+    };
+    let is_delivered = if super::has_column(conn, "message", "is_delivered") {
+        "COALESCE(m.is_delivered,-1)"
+    } else {
+        "-1"
+    };
+    let date_delivered = if super::has_column(conn, "message", "date_delivered") {
+        "COALESCE(m.date_delivered,0)"
+    } else {
+        "0"
+    };
+    // An empty service reads as unknown, which keeps the receipt wording
+    // unchanged on a database that predates the column.
+    let service = if super::has_column(conn, "message", "service") {
+        "COALESCE(m.service,'')"
+    } else {
+        "''"
+    };
     let (scope, direct_chat, value) = match target {
         Target::Chat {row_id,..} => ("WHERE j.chat_id = ?2", "1", rusqlite::types::Value::Integer(*row_id)),
         Target::Participant(handle) => (
@@ -721,7 +916,7 @@ fn outgoing_row_details_since(
             "LOWER(c.chat_identifier)=LOWER(?2) AND COALESCE(c.room_name,'')=''",
             rusqlite::types::Value::Text(handle.clone())),
     };
-    let sql = format!("SELECT DISTINCT m.ROWID,m.text,{attributed},COALESCE(m.cache_has_attachments,0),COALESCE(m.error,0),({direct_chat})
+    let sql = format!("SELECT DISTINCT m.ROWID,m.text,{attributed},COALESCE(m.cache_has_attachments,0),COALESCE(m.error,0),({direct_chat}),{is_sent},{is_delivered},({date_delivered}>0),{service}
         FROM message m JOIN chat_message_join j ON j.message_id=m.ROWID {scope}
         AND m.is_from_me=1 AND m.ROWID>?1 ORDER BY m.ROWID");
     let mut statement = conn.prepare_cached(&sql)?;
@@ -739,20 +934,23 @@ fn outgoing_row_details_since(
                 has_attachments: row.get(3)?,
                 error: row.get(4)?,
                 direct_chat: row.get(5)?,
+                is_sent: row.get(6)?,
+                is_delivered: row.get(7)?,
+                has_delivery_date: row.get(8)?,
+                service: row.get(9)?,
                 attachments: Vec::new(),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     for row in rows.iter_mut().filter(|r| r.has_attachments) {
-        let mut attachments=conn.prepare_cached("SELECT COALESCE(a.filename,''),COALESCE(a.mime_type,''),COALESCE(a.total_bytes,0),COALESCE(a.transfer_state,0)
+        let mut attachments=conn.prepare_cached("SELECT COALESCE(a.filename,''),COALESCE(a.mime_type,''),COALESCE(a.transfer_state,0)
             FROM message_attachment_join j JOIN attachment a ON a.ROWID=j.attachment_id WHERE j.message_id=?1")?;
         row.attachments = attachments
             .query_map([row.row_id], |r| {
                 Ok(ObservedAttachment {
                     filename: r.get(0)?,
                     mime_type: r.get(1)?,
-                    bytes: r.get(2)?,
-                    transfer_state: r.get(3)?,
+                    transfer_state: r.get(2)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -887,6 +1085,283 @@ mod tests {
         std::os::unix::fs::symlink(&png, &link).unwrap();
         assert!(validate_attachment(&link).is_err());
         assert!(validate_attachment(std::path::Path::new("relative.png")).is_err());
+    }
+
+    fn delivery_fixture() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT, room_name TEXT, display_name TEXT, service_name TEXT);
+            CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, service TEXT);
+            CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+            CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, date INTEGER, text TEXT, is_from_me INTEGER, handle_id INTEGER, cache_has_attachments INTEGER DEFAULT 0, error INTEGER DEFAULT 0, is_sent INTEGER DEFAULT 1, is_delivered INTEGER DEFAULT 0, date_delivered INTEGER DEFAULT 0, service TEXT);
+            CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+            CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, filename TEXT, mime_type TEXT, total_bytes INTEGER, transfer_state INTEGER DEFAULT 0);
+            CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+            INSERT INTO chat VALUES (3, 'any;-;+13025353508', '+13025353508', NULL, NULL, 'iMessage');
+            INSERT INTO handle VALUES (1, '+13025353508', 'iMessage');
+            INSERT INTO chat_handle_join VALUES (3, 1);
+            "#,
+        )
+        .unwrap();
+        conn
+    }
+
+    fn direct_target() -> Target {
+        Target::Chat {
+            row_id: 3,
+            guid: "any;-;+13025353508".into(),
+        }
+    }
+
+    fn staged_photo() -> SentAttachment {
+        SentAttachment {
+            path: PathBuf::from("photo.png"),
+            mime_type: "image/png",
+            size_bytes: 10,
+        }
+    }
+
+    fn blank_receipt() -> SendReceipt {
+        SendReceipt {
+            success: false,
+            recipient: "+13025353508".into(),
+            chat_guid: Some("any;-;+13025353508".into()),
+            transport: "Messages",
+            status: "not_sent",
+            text_status: "not_requested",
+            attachment_status: "not_requested",
+            delivery_status: "unconfirmed",
+            delivery_receipt: "unavailable",
+            link_card: "not_a_link",
+            message_row_ids: Vec::new(),
+            retry_safe: false,
+            attachment: None,
+            error: None,
+        }
+    }
+
+    fn verdict(
+        conn: &Connection,
+        text: Option<&str>,
+        attachment: Option<&SentAttachment>,
+    ) -> SendReceipt {
+        let rows = outgoing_row_details_since(conn, &direct_target(), 0).unwrap();
+        let outcomes = leg_outcomes(&rows, text, attachment);
+        let mut receipt = blank_receipt();
+        finalize_receipt(&mut receipt, outcomes, CONFIRM_TIMEOUT);
+        receipt
+    }
+
+    /// Messages inserts the outgoing row with is_sent = 0 and error = 0 while the
+    /// handoff is still in flight. Reading error alone reported that as sent.
+    #[test]
+    fn a_row_still_in_flight_is_not_reported_as_sent() {
+        let conn = delivery_fixture();
+        conn.execute_batch(
+            "INSERT INTO message (ROWID, guid, date, text, is_from_me, error, is_sent)
+             VALUES (20, 'inflight', 0, 'hello', 1, 0, 0);
+             INSERT INTO chat_message_join VALUES (3, 20);",
+        )
+        .unwrap();
+        let receipt = verdict(&conn, Some("hello"), None);
+        assert_eq!(receipt.text_status, "pending");
+        assert!(
+            !receipt.success,
+            "an in-flight row must not be reported as sent"
+        );
+        assert_ne!(receipt.delivery_status, "confirmed");
+    }
+
+    /// 1413 of 1628 recorded outgoing rows in a real chat.db carry
+    /// is_delivered = 0 with error = 0 and a stored row. A missing receipt is
+    /// the recipient's setting, not a failed send.
+    #[test]
+    fn an_absent_delivery_receipt_is_not_a_failure() {
+        let conn = delivery_fixture();
+        conn.execute_batch(
+            "INSERT INTO message (ROWID, guid, date, text, is_from_me, error, is_sent, is_delivered)
+             VALUES (21, 'accepted', 0, 'hello', 1, 0, 1, 0);
+             INSERT INTO chat_message_join VALUES (3, 21);",
+        )
+        .unwrap();
+        let receipt = verdict(&conn, Some("hello"), None);
+        assert!(receipt.success, "{}", receipt.error.unwrap_or_default());
+        assert_eq!(receipt.status, "sent");
+        assert_eq!(receipt.delivery_receipt, "accepted");
+    }
+
+    #[test]
+    fn a_delivery_receipt_is_reported_when_it_lands() {
+        let conn = delivery_fixture();
+        conn.execute_batch(
+            "INSERT INTO message (ROWID, guid, date, text, is_from_me, error, is_sent, is_delivered)
+             VALUES (22, 'delivered', 0, 'hello', 1, 0, 1, 1);
+             INSERT INTO chat_message_join VALUES (3, 22);",
+        )
+        .unwrap();
+        let receipt = verdict(&conn, Some("hello"), None);
+        assert!(receipt.success);
+        assert_eq!(receipt.delivery_receipt, "delivered");
+    }
+
+    /// A date_delivered without is_delivered is still a real receipt.
+    #[test]
+    fn a_delivery_date_alone_counts_as_a_receipt() {
+        let conn = delivery_fixture();
+        conn.execute_batch(
+            "INSERT INTO message (ROWID, guid, date, text, is_from_me, error, is_sent, is_delivered, date_delivered)
+             VALUES (23, 'dated', 0, 'hello', 1, 0, 1, 0, 1234);
+             INSERT INTO chat_message_join VALUES (3, 23);",
+        )
+        .unwrap();
+        let receipt = verdict(&conn, Some("hello"), None);
+        assert_eq!(receipt.delivery_receipt, "delivered");
+    }
+
+    /// The recorded failure shape: error 34 or 3, is_sent 0, transfer_state 6,
+    /// and a filename that never moved into the Messages Attachments store.
+    #[test]
+    fn a_failed_file_transfer_is_reported_as_failed() {
+        let conn = delivery_fixture();
+        conn.execute_batch(
+            "INSERT INTO message (ROWID, guid, date, text, is_from_me, error, is_sent, cache_has_attachments)
+             VALUES (24, 'failedfile', 0, '', 1, 34, 0, 1);
+             INSERT INTO chat_message_join VALUES (3, 24);
+             INSERT INTO attachment VALUES (7, '/tmp/photo.png', 'image/png', 10, 6);
+             INSERT INTO message_attachment_join VALUES (24, 7);",
+        )
+        .unwrap();
+        let receipt = verdict(&conn, None, Some(&staged_photo()));
+        assert_eq!(receipt.attachment_status, "not_sent");
+        assert!(!receipt.success);
+        assert_eq!(receipt.status, "not_sent");
+    }
+
+    /// Every successful recorded send carries a path inside the Messages store.
+    #[test]
+    fn a_file_messages_imported_into_its_own_store_is_confirmed() {
+        let conn = delivery_fixture();
+        conn.execute_batch(
+            "INSERT INTO message (ROWID, guid, date, text, is_from_me, error, is_sent, is_delivered, cache_has_attachments)
+             VALUES (25, 'okfile', 0, '', 1, 0, 1, 0, 1);
+             INSERT INTO chat_message_join VALUES (3, 25);
+             INSERT INTO attachment VALUES (8, '/Users/x/Library/Messages/Attachments/ab/cd/photo.png', 'image/png', 10, 5);
+             INSERT INTO message_attachment_join VALUES (25, 8);",
+        )
+        .unwrap();
+        let receipt = verdict(&conn, None, Some(&staged_photo()));
+        assert_eq!(receipt.attachment_status, "sent");
+        assert!(receipt.success, "{}", receipt.error.unwrap_or_default());
+        assert_eq!(receipt.delivery_receipt, "accepted");
+    }
+
+    /// A real send: the staged photo was 336,438 bytes and Messages recorded
+    /// total_bytes = 256,398 on the row that imported correctly, because it
+    /// recompressed the image. Equal bytes cannot be the identity rule.
+    #[test]
+    fn a_transcoded_photo_is_still_the_reviewed_file() {
+        let conn = delivery_fixture();
+        conn.execute_batch(
+            "INSERT INTO message (ROWID, guid, date, text, is_from_me, error, is_sent, is_delivered, cache_has_attachments, service)
+             VALUES (26, 'transcoded', 0, '', 1, 0, 1, 1, 1, 'iMessage');
+             INSERT INTO chat_message_join VALUES (3, 26);
+             INSERT INTO attachment VALUES (9, '/Users/x/Library/Messages/Attachments/21/01/photo.png', 'image/png', 256398, 5);
+             INSERT INTO message_attachment_join VALUES (26, 9);",
+        )
+        .unwrap();
+        let reviewed = SentAttachment {
+            path: PathBuf::from("photo.png"),
+            mime_type: "image/png",
+            size_bytes: 336_438,
+        };
+        let receipt = verdict(&conn, None, Some(&reviewed));
+        assert_eq!(receipt.attachment_status, "sent");
+        assert!(receipt.success, "{}", receipt.error.unwrap_or_default());
+        assert_eq!(receipt.delivery_receipt, "delivered");
+    }
+
+    /// A live probe 200 ms after a real send saw the copy already parked in the
+    /// store while is_sent was still 0, so a store path alone proves nothing. A
+    /// transfer that has not finished stays pending.
+    #[test]
+    fn a_store_path_still_transferring_is_not_confirmed() {
+        let conn = delivery_fixture();
+        conn.execute_batch(
+            "INSERT INTO message (ROWID, guid, date, text, is_from_me, error, is_sent, is_delivered, cache_has_attachments, service)
+             VALUES (27, 'uploading', 0, '', 1, 0, 1, 0, 1, 'iMessage');
+             INSERT INTO chat_message_join VALUES (3, 27);
+             INSERT INTO attachment VALUES (10, '/Users/x/Library/Messages/Attachments/ab/cd/photo.png', 'image/png', 10, 2);
+             INSERT INTO message_attachment_join VALUES (27, 10);",
+        )
+        .unwrap();
+        let receipt = verdict(&conn, None, Some(&staged_photo()));
+        assert_eq!(receipt.attachment_status, "pending");
+        assert!(!receipt.success);
+        assert_ne!(receipt.delivery_status, "confirmed");
+    }
+
+    /// Only iMessage records a peer receipt, so a short message must not promise
+    /// one. The handoff itself is still a success.
+    #[test]
+    fn a_short_message_cannot_promise_a_receipt() {
+        let conn = delivery_fixture();
+        conn.execute_batch(
+            "INSERT INTO message (ROWID, guid, date, text, is_from_me, error, is_sent, is_delivered, service)
+             VALUES (28, 'sms', 0, 'hello', 1, 0, 1, 0, 'SMS');
+             INSERT INTO chat_message_join VALUES (3, 28);",
+        )
+        .unwrap();
+        let receipt = verdict(&conn, Some("hello"), None);
+        assert!(receipt.success, "{}", receipt.error.unwrap_or_default());
+        assert_eq!(receipt.delivery_receipt, "unavailable");
+    }
+
+    #[test]
+    fn the_upload_window_grows_with_the_file() {
+        assert_eq!(confirm_window(None), CONFIRM_TIMEOUT);
+        let photo = SentAttachment {
+            path: PathBuf::from("photo.png"),
+            mime_type: "image/png",
+            size_bytes: 10,
+        };
+        assert!(confirm_window(Some(&photo)) >= ATTACHMENT_CONFIRM_TIMEOUT);
+        let video = SentAttachment {
+            path: PathBuf::from("clip.mp4"),
+            mime_type: "video/mp4",
+            size_bytes: 3_900_000,
+        };
+        let window = confirm_window(Some(&video));
+        assert!(window > ATTACHMENT_CONFIRM_TIMEOUT, "{window:?}");
+        assert!(window < ATTACHMENT_CONFIRM_TIMEOUT_MAX, "{window:?}");
+        let huge = SentAttachment {
+            path: PathBuf::from("long.mov"),
+            mime_type: "video/quicktime",
+            size_bytes: 20_000_000,
+        };
+        assert_eq!(confirm_window(Some(&huge)), ATTACHMENT_CONFIRM_TIMEOUT_MAX);
+    }
+
+    /// One row can carry two attachments, one copied into the store and one left
+    /// behind. Counting them as two matching rows reported the send as unknown,
+    /// so the row's verdict is the worst of its attachments.
+    #[test]
+    fn one_row_with_a_failed_and_a_copied_file_fails_the_row() {
+        let conn = delivery_fixture();
+        conn.execute_batch(
+            "INSERT INTO message (ROWID, guid, date, text, is_from_me, error, is_sent, cache_has_attachments, service)
+             VALUES (29, 'pair', 0, '', 1, 0, 1, 1, 'iMessage');
+             INSERT INTO chat_message_join VALUES (3, 29);
+             INSERT INTO attachment VALUES (11, '/Users/x/Library/Messages/Attachments/ab/cd/photo.png', 'image/png', 10, 5);
+             INSERT INTO attachment VALUES (12, '/tmp/photo.png', 'image/png', 10, 6);
+             INSERT INTO message_attachment_join VALUES (29, 11);
+             INSERT INTO message_attachment_join VALUES (29, 12);",
+        )
+        .unwrap();
+        let receipt = verdict(&conn, None, Some(&staged_photo()));
+        assert_eq!(receipt.attachment_status, "not_sent");
+        assert!(!receipt.success);
+        assert_eq!(receipt.message_row_ids, vec![29]);
     }
 
     #[test]
