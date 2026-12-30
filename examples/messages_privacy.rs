@@ -21,7 +21,10 @@ fn main() {
     const PLIST: &str =
         "Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist";
     if std::env::args().nth(1).as_deref() != Some("--isolated") {
-        let home = tempfile::tempdir().unwrap();
+        let home = tempfile::Builder::new()
+            .prefix("privacy-")
+            .tempdir()
+            .unwrap();
         let app = home.path().join("Fixture.app/Contents/MacOS/fixture");
         fs::create_dir_all(app.parent().unwrap()).unwrap();
         fs::copy(std::env::current_exe().unwrap(), &app).unwrap();
@@ -71,7 +74,7 @@ fn main() {
     CREATE TABLE handle(id);
     CREATE TABLE message(guid,date,text,attributedBody,is_from_me,handle_id,service,subject,associated_message_guid,associated_message_type,associated_message_emoji);
     CREATE TABLE message_attachment_join(message_id,attachment_id);
-    CREATE TABLE attachment(transfer_name,filename,mime_type,uti,total_bytes,is_sticker);
+    CREATE TABLE attachment(transfer_name,filename,mime_type,uti,total_bytes,is_sticker,transfer_state);
     INSERT INTO chat VALUES(1,'fixture','fixture','fixture','iMessage');
     INSERT INTO message(guid,date,text,is_from_me) VALUES('synthetic',1000000000,'fixture',1);
     INSERT INTO chat_message_join VALUES(1,1);").unwrap();
@@ -311,6 +314,31 @@ fn store_stall(healthy: proxy_integrations::messages::MessagesStore) {
         )
     };
     let reviewed = prepare(&healthy).unwrap();
+    use sha2::{Digest, Sha256};
+    let png = hex::decode(concat!(
+        "89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c02",
+        "0000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082"
+    ))
+    .unwrap();
+    let original = path.with_file_name("fixture.png");
+    let snapshot = path.with_file_name("snapshot");
+    let staging = path.with_file_name(".proxy-staging");
+    fs::write(&original, &png).unwrap();
+    let with_attachment = healthy
+        .prepare_send(
+            SendRequest {
+                recipient: "fixture".into(),
+                text: None,
+                attachment_path: Some(original),
+            },
+            |_, _, bytes| {
+                fs::write(&snapshot, bytes)?;
+                Ok(hex::encode(Sha256::digest(bytes)))
+            },
+        )
+        .unwrap();
+    let digest = &with_attachment.attachment.as_ref().unwrap().reference;
+    let source = Some((snapshot.as_path(), digest.as_str()));
     let timed_out = |error: MessagesError| {
         assert!(matches!(error, MessagesError::StoreTimedOut));
         assert_eq!(error.to_string(), STORE_TIMEOUT);
@@ -318,6 +346,13 @@ fn store_stall(healthy: proxy_integrations::messages::MessagesStore) {
     let start = Instant::now();
     thread::scope(|scope| {
         scope.spawn(|| timed_out(blocked.check_access().unwrap_err()));
+        scope.spawn(|| {
+            timed_out(
+                blocked
+                    .deliver_reviewed_with(&with_attachment, source, |_, _, _| unreachable!())
+                    .unwrap_err(),
+            )
+        });
         scope.spawn(|| timed_out(prepare(&blocked).unwrap_err()));
         scope.spawn(|| {
             timed_out(
@@ -327,6 +362,7 @@ fn store_stall(healthy: proxy_integrations::messages::MessagesStore) {
             )
         });
     });
+    assert!(!staging.try_exists().unwrap());
     println!(
         "FIFO store access, prepare and delivery rejected in {:?}",
         start.elapsed()
@@ -355,6 +391,21 @@ fn store_stall(healthy: proxy_integrations::messages::MessagesStore) {
         Ok(())
     }).unwrap();
     assert!(receipt.success);
+    let receipt = blocked.deliver_reviewed_with(&with_attachment, source, |_, payload, _| {
+        let staged = std::path::Path::new(payload);
+        assert!(staged.starts_with(&staging));
+        assert_eq!(fs::read(staged).unwrap(), png);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("INSERT INTO message(is_from_me,cache_has_attachments) VALUES(1,1);
+                          INSERT INTO chat_message_join VALUES(1,last_insert_rowid());").unwrap();
+        db.execute("INSERT INTO attachment(filename,mime_type,total_bytes,transfer_state)
+                    VALUES('/Library/Messages/Attachments/fixture.png','image/png',?1,5)", [png.len() as i64]).unwrap();
+        db.execute("INSERT INTO message_attachment_join VALUES((SELECT MAX(ROWID) FROM message),last_insert_rowid())", []).unwrap();
+        Ok(())
+    }).unwrap();
+    assert!(receipt.success);
+    assert_eq!(receipt.attachment.unwrap().size_bytes, png.len() as u64);
+    println!("No staging during stall; verified PNG staged and confirmed after recovery");
     println!("Store access, preparation and mock delivery recovered");
 }
 

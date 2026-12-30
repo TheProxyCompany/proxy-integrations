@@ -1,4 +1,5 @@
-//! STORE guards chat.db and attachment opens. CONTACTS guards AddressBook
+//! STORE guards chat.db/WAL initialization, attachment opens and reviewed
+//! writes under .proxy-staging. CONTACTS guards AddressBook
 //! discovery and opens, plus Swift contact lookups. SQLite queries and file
 //! reads run after admission, outside the open budget. Expiration releases
 //! callers but never frees a slot until its worker actually returns.

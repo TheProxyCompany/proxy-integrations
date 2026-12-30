@@ -186,13 +186,12 @@ impl MessagesStore {
                 "The reviewed attachment is unavailable".into(),
             ));
         }
-        let staged = request
+        let verified = request
             .attachment
             .as_ref()
             .zip(source)
             .map(|(attachment, (path, digest))| {
-                super::attachment::stage_reviewed(
-                    &self.path,
+                super::attachment::verify_reviewed_source(
                     path,
                     &attachment.filename,
                     &attachment.mime_type,
@@ -201,6 +200,9 @@ impl MessagesStore {
             })
             .transpose()?;
         let conn = self.open()?;
+        let staged = verified
+            .map(|attachment| super::attachment::stage_verified(&self.path, attachment))
+            .transpose()?;
         let target = &request.target;
         let chat_guid = match &target {
             Target::Chat { guid, .. } => Some(guid.clone()),
