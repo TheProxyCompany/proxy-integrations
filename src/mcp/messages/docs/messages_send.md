@@ -25,18 +25,29 @@ Rules, in order:
 1. `error != 0` is a failure, and so is `transfer_state = 6` on an attachment.
 2. `is_sent = 1` settles the handoff. Messages inserts the row with
    `is_sent = 0`, so a row that still reads zero is reported as `pending`, never
-   as sent.
-3. An attachment is only `sent` once its path sits inside
+   as sent. A probe 200 ms after a real send found `is_sent = 0` while the file
+   was already sitting in the store, so a stored path settles nothing on its own.
+3. An attachment is only `sent` once its transfer finished (`transfer_state` 0
+   or 5, so not still uploading) and its path sits inside
    `/Library/Messages/Attachments/`, which is where Messages puts a copy it
    imported. A file that stays on its original outside path never transferred.
-4. `delivery_receipt` never changes `success`. Messages records the peer receipt
+4. The recorded byte count is not used to identify the file. Messages
+   recompresses images: a live send of a 336,438 byte photo was recorded at
+   256,398 bytes on the very row that imported correctly. The file name and
+   media type identify the copy.
+5. When one row carries several attachments, the row takes the worst of them, so
+   a file that failed is never hidden behind one that imported.
+6. `delivery_receipt` never changes `success`. Messages records the peer receipt
    separately and much later: across 1,631 recorded outgoing rows the receipt
    arrived an average of about 40 minutes after the send, and up to 48 hours. A
    recipient who has delivery receipts off never produces one. Reporting those
-   sends as failed would have mislabelled 1,413 real successes.
+   sends as failed would have mislabelled 1,413 real successes. Only iMessage
+   records a peer receipt in this database, so a short message reports
+   `unavailable` rather than promising one that cannot arrive.
 
-Text waits up to 5 seconds to settle, and a file waits up to 60 seconds because
-it still has to upload and import. Both windows are bounded.
+Text waits up to 5 seconds to settle. A file waits a minute for the handshake
+plus a second per 64 KiB it has to upload, capped at four minutes, so a 3.9 MB
+video gets about two minutes. Every window is bounded.
 
 ## Attachments are staged
 
@@ -47,6 +58,13 @@ path inside the Messages store. Proxy therefore copies the reviewed bytes into
 `Library/Messages/.proxy-staging/`, checks the copy's size, media type and
 SHA-256 against the reviewed snapshot, sends that copy, and removes it once the
 transfer reaches a verdict.
+
+The staging directory is a hidden dot-directory, which looked like a possible
+cause of the same failures. It is not: a live send of a file staged there
+transferred and imported, rewriting its path into
+`Library/Messages/Attachments/21/01/` with `transfer_state = 5`, `is_sent = 1`
+and `is_delivered = 1`. The copy stays hidden so it never shows up in Finder or
+a file picker.
 
 ## Links
 

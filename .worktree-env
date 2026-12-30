@@ -1,0 +1,8 @@
+export PROXY_MESH_ISOLATED='1'
+export PROXY_PORT='51788'
+export WT_BRANCH='origin/main'
+export WT_ID='ws_7fafab8b'
+export WT_KIND='worksite'
+export WT_ROOT='/Users/theproxycompany/.proxy-worksites/Proxy/ws_7fafab8b/github.com-theproxycompany-proxy-integrations'
+export WT_SLOT='77'
+export WT_SOURCE_ROOT='/Users/theproxycompany/.proxy-worksites/Proxy/sources/github.com-theproxycompany-proxy-integrations'
