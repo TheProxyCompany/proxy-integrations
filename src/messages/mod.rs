@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use base64::Engine;
 use chrono::{DateTime, TimeZone, Utc};
-use rusqlite::types::Value as SqlValue;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::{Value as SqlValue, ValueRef as SqlValueRef};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -383,10 +384,11 @@ impl MessagesStore {
         let conn = self.open()?;
         let contacts = self.load_contacts();
         let mut matches = Vec::new();
+        let mut seen_guids = HashSet::new();
         let mut skipped = 0usize;
         let mut cursor = 0usize;
         loop {
-            let candidates = search_candidates(
+            let (candidates, fetched) = search_candidates(
                 &conn,
                 &query,
                 &contacts,
@@ -394,8 +396,12 @@ impl MessagesStore {
                 SEARCH_CANDIDATE_PAGE,
                 cursor,
             )?;
-            let fetched = candidates.len();
             for message in candidates {
+                // A message joined to several chats comes back once per join.
+                // Dedupe across pages, since SQL LIMIT/OFFSET counts joined rows.
+                if !seen_guids.insert(message.guid.clone()) {
+                    continue;
+                }
                 if !message_matches(&message, &needle) {
                     continue;
                 }
@@ -470,6 +476,25 @@ impl MessagesStore {
         )?;
         conn.busy_timeout(Duration::from_secs(2))?;
         conn.pragma_update(None, "query_only", true)?;
+        // SQLite's built-in LOWER folds ASCII only. Search prefilters in SQL and
+        // confirms in Rust with Unicode lowercase, so the prefilter folds with
+        // the same rule to avoid dropping non-ASCII matches.
+        conn.create_scalar_function(
+            "PROXY_CASEFOLD",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let folded = match ctx.get_raw(0) {
+                    SqlValueRef::Null => String::new(),
+                    SqlValueRef::Text(bytes) | SqlValueRef::Blob(bytes) => {
+                        String::from_utf8_lossy(bytes).to_lowercase()
+                    }
+                    SqlValueRef::Integer(value) => value.to_string(),
+                    SqlValueRef::Real(value) => value.to_string(),
+                };
+                Ok(folded)
+            },
+        )?;
         Ok(conn)
     }
 

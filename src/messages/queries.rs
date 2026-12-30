@@ -25,11 +25,11 @@ pub(super) fn search_candidates(
     term: &str,
     limit: usize,
     offset: usize,
-) -> Result<Vec<MessageRecord>, MessagesError> {
+) -> Result<(Vec<MessageRecord>, usize), MessagesError> {
     let (mut sql, mut values) = message_select(conn, query);
     push_text_match(&mut sql, &mut values, term);
     push_page(&mut sql, &mut values, limit, offset);
-    load_messages(conn, &sql, values, contacts)
+    load_messages_counted(conn, &sql, values, contacts)
 }
 
 fn message_select(conn: &Connection, query: &MessageQuery) -> (String, Vec<SqlValue>) {
@@ -91,24 +91,26 @@ fn message_select(conn: &Connection, query: &MessageQuery) -> (String, Vec<SqlVa
 }
 
 fn push_text_match(sql: &mut String, values: &mut Vec<SqlValue>, term: &str) {
+    // SQLite's LOWER folds ASCII only, so the prefilter folds with the same
+    // Unicode lowercase the in-memory confirmation uses. A needle that folds
+    // differently than the raw term still matches the raw column too.
     let needle = term.trim().to_lowercase();
-    let raw = term.trim().to_string();
     sql.push_str(concat!(
-        " AND (INSTR(LOWER(COALESCE(m.text, '')), ?) > 0",
+        " AND (INSTR(PROXY_CASEFOLD(COALESCE(m.text, '')), ?) > 0",
         " OR INSTR(COALESCE(m.text, ''), ?) > 0",
-        " OR INSTR(LOWER(COALESCE(m.subject, '')), ?) > 0",
+        " OR INSTR(PROXY_CASEFOLD(COALESCE(m.subject, '')), ?) > 0",
         " OR INSTR(COALESCE(m.subject, ''), ?) > 0",
         " OR (COALESCE(m.text, '') = ''",
-        " AND (INSTR(LOWER(CAST(m.attributedBody AS TEXT)), ?) > 0",
+        " AND (INSTR(PROXY_CASEFOLD(CAST(m.attributedBody AS TEXT)), ?) > 0",
         " OR INSTR(CAST(m.attributedBody AS TEXT), ?) > 0)))",
     ));
     for value in [
         needle.clone(),
-        raw.clone(),
+        term.trim().to_string(),
         needle.clone(),
-        raw.clone(),
-        needle,
-        raw,
+        term.trim().to_string(),
+        needle.clone(),
+        term.trim().to_string(),
     ] {
         values.push(SqlValue::Text(value));
     }
@@ -126,11 +128,25 @@ fn load_messages(
     values: Vec<SqlValue>,
     contacts: &ContactMap,
 ) -> Result<Vec<MessageRecord>, MessagesError> {
+    Ok(load_messages_counted(conn, sql, values, contacts)?.0)
+}
+
+/// Returns the deduplicated messages and the raw row count before dedupe.
+/// Callers that page through SQL rows advance their cursor by the raw count,
+/// because SQL LIMIT/OFFSET counts joined rows, not deduplicated messages.
+fn load_messages_counted(
+    conn: &Connection,
+    sql: &str,
+    values: Vec<SqlValue>,
+    contacts: &ContactMap,
+) -> Result<(Vec<MessageRecord>, usize), MessagesError> {
     let mut statement = conn.prepare(sql)?;
     let mut rows = statement.query(params_from_iter(values))?;
     let mut messages = Vec::new();
     let mut seen = HashSet::new();
+    let mut fetched = 0usize;
     while let Some(row) = rows.next()? {
+        fetched += 1;
         let row_id: i64 = row.get(0)?;
         let guid: String = row.get(1)?;
         if !seen.insert(guid.clone()) {
@@ -217,7 +233,7 @@ fn load_messages(
         }
         message.reactions = applied_reactions.remove(&message.guid).unwrap_or_default();
     }
-    Ok(messages)
+    Ok((messages, fetched))
 }
 
 fn canonical_message_guid(raw: &str) -> &str {
