@@ -1,0 +1,233 @@
+//! End-to-end privacy stall exercise. Run with `cargo run --example messages_privacy` on macOS.
+//! A child process in a synthetic app bundle uses an isolated HOME and a FIFO
+//! instead of the approvals file. No real contacts, Messages or capture API.
+#[cfg(target_os = "macos")]
+fn main() {
+    use platform_macos::capture_consent::{
+        capture_blocked_reason, CONSENT_REQUIRED_CODE, CONSENT_TIMEOUT_CODE,
+    };
+    use proxy_integrations::messages::{MessageQuery, MessagesStore};
+    use std::{
+        fs,
+        path::PathBuf,
+        process::Command,
+        sync::Barrier,
+        thread,
+        time::{Duration, Instant},
+    };
+    const PLIST: &str =
+        "Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist";
+    if std::env::args().nth(1).as_deref() != Some("--isolated") {
+        let home = tempfile::tempdir().unwrap();
+        let app = home.path().join("Fixture.app/Contents/MacOS/fixture");
+        fs::create_dir_all(app.parent().unwrap()).unwrap();
+        fs::copy(std::env::current_exe().unwrap(), &app).unwrap();
+        let plist = home.path().join(PLIST);
+        fs::create_dir_all(plist.parent().unwrap()).unwrap();
+        assert!(Command::new("mkfifo")
+            .arg(plist)
+            .status()
+            .unwrap()
+            .success());
+        let mut child = Command::new(app)
+            .arg("--isolated")
+            .env("HOME", home.path())
+            .env_remove(platform_macos::capture_consent::ALLOW_ALERT_ENV)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                return;
+            }
+            if start.elapsed() > Duration::from_secs(60) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("privacy exercise stalled");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let plist = home.join(PLIST);
+    assert!(std::env::current_exe()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .starts_with(home.join("Fixture.app").canonicalize().unwrap()));
+    let db = home.join("chat.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("PRAGMA journal_mode=WAL;
+    CREATE TABLE chat(ROWID INTEGER PRIMARY KEY, guid, chat_identifier, display_name, service_name);
+    CREATE TABLE chat_message_join(chat_id, message_id);
+    CREATE TABLE chat_handle_join(chat_id, handle_id);
+    CREATE TABLE handle(id);
+    CREATE TABLE message(guid,date,text,attributedBody,is_from_me,handle_id,service,subject,associated_message_guid,associated_message_type,associated_message_emoji);
+    CREATE TABLE message_attachment_join(message_id,attachment_id);
+    CREATE TABLE attachment(transfer_name,filename,mime_type,uti,total_bytes,is_sticker);
+    INSERT INTO chat VALUES(1,'fixture','fixture','fixture','iMessage');
+    INSERT INTO message(guid,date,text,is_from_me) VALUES('synthetic',1000000000,'fixture',1);
+    INSERT INTO chat_message_join VALUES(1,1);").unwrap();
+    let store = MessagesStore::new(db).with_address_book_paths([]);
+    let begin = Barrier::new(3);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            begin.wait();
+            assert_eq!(store.chats(1, 0).unwrap().len(), 1);
+        });
+        scope.spawn(|| {
+            begin.wait();
+            assert_eq!(store.messages(MessageQuery::default()).unwrap().len(), 1);
+        });
+        scope.spawn(|| {
+            begin.wait();
+            assert_eq!(
+                store
+                    .search("fixture", MessageQuery::default())
+                    .unwrap()
+                    .len(),
+                1
+            );
+        });
+    });
+    println!("Three concurrent WAL reads completed");
+    // A computed view forces real SQLite work after the WAL opens.
+    conn.execute_batch(
+        "ALTER TABLE message RENAME TO rows;
+    CREATE VIEW message AS SELECT ROWID AS ROWID, * FROM rows WHERE
+    (WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<30000000)
+    SELECT max(x) FROM n)>0;",
+    )
+    .unwrap();
+    let start = Instant::now();
+    assert_eq!(store.chats(1, 0).unwrap()[0].message_count, 1);
+    println!("Slow WAL read completed in {:?}", start.elapsed());
+    assert!(start.elapsed() > Duration::from_secs(3));
+    let bridge = thread::spawn(contacts_burst);
+    let begin = Barrier::new(8);
+    let start = Instant::now();
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                begin.wait();
+                let error = capture_blocked_reason().unwrap();
+                assert!(
+                    error.contains(CONSENT_TIMEOUT_CODE) && !error.contains("permissions grant")
+                );
+            });
+        }
+    });
+    println!("Eight consent callers released in {:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(2));
+    thread::sleep(Duration::from_secs(11));
+    let start = Instant::now();
+    assert!(capture_blocked_reason()
+        .unwrap()
+        .contains(CONSENT_TIMEOUT_CODE));
+    assert!(start.elapsed() < Duration::from_millis(100));
+    fs::write(&plist, b"late unknown").unwrap();
+    fs::remove_file(&plist).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    assert!(capture_blocked_reason()
+        .unwrap()
+        .contains(CONSENT_TIMEOUT_CODE));
+    thread::sleep(Duration::from_secs(11));
+    assert!(capture_blocked_reason()
+        .unwrap()
+        .contains(CONSENT_REQUIRED_CODE));
+    fs::write(
+        &plist,
+        format!(
+            "<plist version=\"1.0\"><dict><key>file://{}/</key><dict/></dict></plist>",
+            home.join("Fixture.app").canonicalize().unwrap().display()
+        ),
+    )
+    .unwrap();
+    assert!(capture_blocked_reason()
+        .unwrap()
+        .contains(CONSENT_REQUIRED_CODE));
+    thread::sleep(Duration::from_millis(2100));
+    assert!(capture_blocked_reason().is_none());
+    fs::remove_file(plist).unwrap();
+    assert!(capture_blocked_reason().is_none());
+    bridge.join().unwrap();
+    println!("Consent timeout, cooldown, missing cache and recorded latch verified");
+}
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    panic!("Requires macOS 15 or newer");
+}
+
+#[cfg(target_os = "macos")]
+fn contacts_burst() {
+    use proxy_integrations::{
+        bridge::register_swift_bridge,
+        mcp::messages::{MessageApprovalHost, MessagesToolSurface},
+        messages::SendRequest,
+    };
+    use proxy_node_server::{
+        mcp_protocol::{ToolCallRequest, ToolCaller},
+        mcp_server::McpToolSurface,
+    };
+    use std::{
+        ffi::c_char,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Barrier,
+        },
+        time::{Duration, Instant},
+    };
+    struct NoSend;
+    #[async_trait::async_trait]
+    impl MessageApprovalHost for NoSend {
+        async fn propose(
+            self: Arc<Self>,
+            _: SendRequest,
+            _: ToolCaller,
+            _: Option<String>,
+            _: Option<String>,
+        ) -> Result<serde_json::Value, String> {
+            unreachable!()
+        }
+    }
+    static RELEASE: Barrier = Barrier::new(2);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn bridge(_: *const c_char, _: *const c_char) -> *mut c_char {
+        if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+            RELEASE.wait();
+        }
+        // The bridge contract transfers a malloc-owned string to the caller.
+        unsafe { libc::strdup(c"{}".as_ptr()) }
+    }
+    register_swift_bridge(bridge);
+    let surface = Arc::new(MessagesToolSurface::new(Arc::new(NoSend)));
+    let call = || {
+        let surface = surface.clone();
+        async move {
+            let request:ToolCallRequest=serde_json::from_value(serde_json::json!({"name":"messages_find_contacts","arguments":{"query":"fixture"}})).unwrap();
+            surface.handle_tool_call(&request, None, None).await
+        }
+    };
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let start = Instant::now();
+        let burst: Vec<_> = (0..8).map(|_| tokio::spawn(call())).collect();
+        for task in burst {
+            let response = task.await.unwrap();
+            assert_eq!(response.is_error, Some(true));
+            let text = serde_json::to_string(&response).unwrap();
+            assert!(text.contains("tccd") && !text.contains("Full Disk Access"));
+        }
+        println!("Eight Contacts callers released in {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let start = Instant::now();
+        assert_eq!(call().await.is_error, Some(true));
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        RELEASE.wait();
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert_ne!(call().await.is_error, Some(true));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        println!("One stalled bridge call, one recovery call");
+    });
+}

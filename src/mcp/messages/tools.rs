@@ -73,7 +73,12 @@ pub(super) async fn handle_tool_call(
                 Err(error) => ToolCallResult::error(error),
             }
         }
-        "messages_find_contacts" => call_bridge("messages.find_contacts", args).await,
+        "messages_find_contacts" => tokio::task::spawn_blocking(move || find_contacts(args))
+            .await
+            .map_err(|error| format!("Contacts worker failed: {error}"))
+            .and_then(|result| result)
+            .map(ToolCallResult::structured)
+            .unwrap_or_else(ToolCallResult::error),
         "messages_send" => match serde_json::from_value::<SendRequest>(args) {
             Ok(mut request) => {
                 if let Some(ref mut text) = request.text {
@@ -151,22 +156,19 @@ fn lookup_bridge_contact(
     if let Some(cached) = cache.get(trimmed) {
         return cached.clone();
     }
-    let resolved = crate::bridge::call_swift(
-        "messages.find_contacts",
-        &json!({ "query": trimmed, "limit": 1 }),
-    )
-    .ok()
-    .and_then(|value| {
-        value
-            .get("contacts")
-            .and_then(Value::as_array)
-            .and_then(|items| items.first())
-            .and_then(|item| item.get("name"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-    });
+    let resolved = find_contacts(json!({ "query": trimmed, "limit": 1 }))
+        .ok()
+        .and_then(|value| {
+            value
+                .get("contacts")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(|item| item.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        });
     cache.insert(trimmed.to_string(), resolved.clone());
     resolved
 }
@@ -182,41 +184,16 @@ where
         .unwrap_or_else(ToolCallResult::error)
 }
 
-/// Cap on Messages store calls that may sit inside the kernel at once.
-/// Opening chat.db or the address book without Full Disk Access blocks in
-/// TCC, and every blocked call pins a tokio blocking thread for good.
-static MESSAGES_BLOCKING_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-
-/// How long a Messages tool call waits for its blocking worker before
-/// reporting the access error instead of hanging the caller.
-const MESSAGES_BLOCKING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
-fn messages_access_blocked() -> String {
-    "Messages is blocked because macOS denied access to chat.db. Grant Proxy Full Disk Access in System Settings > Privacy & Security > Full Disk Access, then restart Proxy.".to_string()
-}
-
 async fn blocking_store_value<T, F>(operation: F) -> Result<Value, String>
 where
     T: serde::Serialize + Send + 'static,
     F: FnOnce(MessagesStore) -> Result<T, crate::messages::MessagesError> + Send + 'static,
 {
-    let permit = MESSAGES_BLOCKING_PERMITS
-        .try_acquire()
-        .map_err(|_| messages_access_blocked())?;
-    let join = tokio::task::spawn_blocking(move || {
-        // The permit rides inside the blocking closure, so a caller timeout
-        // never frees a slot while this thread is still stuck in the kernel.
-        let _permit = permit;
-        let store = MessagesStore::default_for_current_user()?;
-        operation(store)
-    });
-    match tokio::time::timeout(MESSAGES_BLOCKING_TIMEOUT, join).await {
-        Ok(joined) => joined
-            .map_err(|error| format!("Messages worker failed: {error}"))
-            .and_then(|result| result.map_err(|error| error.to_string()))
-            .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string())),
-        Err(_) => Err(messages_access_blocked()),
-    }
+    tokio::task::spawn_blocking(move || operation(MessagesStore::default_for_current_user()?))
+        .await
+        .map_err(|error| format!("Messages worker failed: {error}"))
+        .and_then(|result| result.map_err(|error| error.to_string()))
+        .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
 }
 
 fn attachment_tool_result(mut value: Value) -> ToolCallResult {
@@ -255,11 +232,11 @@ fn attachment_tool_result(mut value: Value) -> ToolCallResult {
     ToolCallResult::structured(value)
 }
 
-async fn call_bridge(command: &str, args: Value) -> ToolCallResult {
-    match crate::bridge::call_swift_async(command, &args).await {
-        Ok(value) => ToolCallResult::structured(value),
-        Err(error) => ToolCallResult::error(error.to_string()),
-    }
+fn find_contacts(args: Value) -> Result<Value, String> {
+    crate::messages::open_gate::CONTACTS
+        .run(move || crate::bridge::call_swift("messages.find_contacts", &args))
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
 }
 
 fn message_query(args: &Value, default_window: Duration) -> Result<MessageQuery, String> {

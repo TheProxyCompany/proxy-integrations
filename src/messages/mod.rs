@@ -9,6 +9,7 @@ use rusqlite::{params, params_from_iter, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub(crate) mod open_gate;
 mod queries;
 use queries::{attachment_by_id, participants_by_chat, query_messages};
 mod attachment;
@@ -24,6 +25,10 @@ const MENTION_KEY: &[u8] = b"__kIMMentionConfirmedMention";
 
 #[derive(Debug, Error)]
 pub enum MessagesError {
+    #[error("The Messages or Contacts store did not respond within 3 seconds. A macOS privacy service (tccd) or a pending system prompt may be delaying access. Try again shortly.")]
+    StoreTimedOut,
+    #[error("Could not start the Messages access worker: {0}")]
+    Worker(std::io::Error),
     #[error("Messages database not found at {0}")]
     DatabaseNotFound(PathBuf),
     #[error("HOME is not available")]
@@ -39,6 +44,7 @@ pub enum MessagesError {
 #[derive(Debug, Clone)]
 pub struct MessagesStore {
     path: PathBuf,
+    address_book_roots: Vec<PathBuf>,
     address_book_paths: Vec<PathBuf>,
     extra_contacts: HashMap<String, String>,
 }
@@ -212,20 +218,16 @@ impl ContactMap {
 impl MessagesStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let mut address_book_paths = Vec::new();
-        if let Some(parent) = path.parent() {
-            address_book_paths.extend(discover_address_book_paths(parent));
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            for candidate in discover_address_book_paths(Path::new(&home)) {
-                if !address_book_paths.contains(&candidate) {
-                    address_book_paths.push(candidate);
-                }
-            }
-        }
+        let address_book_roots = path
+            .parent()
+            .map(Path::to_owned)
+            .into_iter()
+            .chain(std::env::var_os("HOME").map(PathBuf::from))
+            .collect();
         Self {
             path,
-            address_book_paths,
+            address_book_roots,
+            address_book_paths: Vec::new(),
             extra_contacts: HashMap::new(),
         }
     }
@@ -235,12 +237,14 @@ impl MessagesStore {
         let home_path = PathBuf::from(home);
         Ok(Self {
             path: home_path.join("Library/Messages/chat.db"),
-            address_book_paths: discover_address_book_paths(&home_path),
+            address_book_roots: vec![home_path],
+            address_book_paths: Vec::new(),
             extra_contacts: HashMap::new(),
         })
     }
 
     pub fn with_address_book_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.address_book_roots.clear();
         self.address_book_paths = paths.into_iter().collect();
         self
     }
@@ -257,7 +261,7 @@ impl MessagesStore {
     }
 
     pub fn resolve_contact_name(&self, handle: &str) -> Option<String> {
-        self.load_contacts().resolve(handle)
+        self.load_contacts().ok()?.resolve(handle)
     }
 
     pub fn path(&self) -> &Path {
@@ -276,7 +280,12 @@ impl MessagesStore {
                     error: Some("Messages history has not been created on this Mac".to_string()),
                 });
             }
-            Err(MessagesError::Database(error)) => {
+            Err(MessagesError::Database(error))
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::CannotOpen | rusqlite::ErrorCode::PermissionDenied)
+                ) =>
+            {
                 return Ok(AccessReport {
                     path: self.path.clone(),
                     readable: false,
@@ -308,7 +317,7 @@ impl MessagesStore {
 
     pub fn chats(&self, limit: usize, offset: usize) -> Result<Vec<ChatSummary>, MessagesError> {
         let conn = self.open()?;
-        let contacts = self.load_contacts();
+        let contacts = self.load_contacts()?;
         let limit = bounded_limit(limit);
         let mut statement = conn.prepare(
             r#"SELECT c.ROWID,
@@ -362,7 +371,7 @@ impl MessagesStore {
     pub fn messages(&self, query: MessageQuery) -> Result<Vec<MessageRecord>, MessagesError> {
         validate_range(&query)?;
         let conn = self.open()?;
-        let contacts = self.load_contacts();
+        let contacts = self.load_contacts()?;
         query_messages(&conn, &query, &contacts)
     }
 
@@ -383,7 +392,7 @@ impl MessagesStore {
         query.limit = SEARCH_SCAN_LIMIT;
         query.offset = 0;
         let conn = self.open()?;
-        let contacts = self.load_contacts();
+        let contacts = self.load_contacts()?;
         let messages = query_messages(&conn, &query, &contacts)?;
         Ok(messages
             .into_iter()
@@ -440,31 +449,48 @@ impl MessagesStore {
     }
 
     fn open(&self) -> Result<Connection, MessagesError> {
-        if !self.path.is_file() {
-            return Err(MessagesError::DatabaseNotFound(self.path.clone()));
-        }
-        // Read-only without `immutable=1`: Messages writes through WAL, and an
-        // immutable connection would silently miss live rows in that WAL.
-        let conn = Connection::open_with_flags(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        conn.busy_timeout(Duration::from_secs(2))?;
-        conn.pragma_update(None, "query_only", true)?;
-        Ok(conn)
+        let path = self.path.clone();
+        open_gate::STORE.run(move || {
+            if !path.is_file() {
+                return Err(MessagesError::DatabaseNotFound(path));
+            }
+            // Read-only without `immutable=1`: Messages writes through WAL, and an
+            // immutable connection would silently miss live rows in that WAL.
+            let conn = Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_URI,
+            )?;
+            conn.busy_timeout(Duration::from_secs(2))?;
+            conn.pragma_update(None, "query_only", true)?;
+            // Force SQLite to open WAL and shared memory before leaving the gate.
+            conn.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))?;
+            Ok(conn)
+        })?
     }
 
-    fn load_contacts(&self) -> ContactMap {
-        let mut map = ContactMap::default();
-        for path in &self.address_book_paths {
-            load_address_book_db(path, &mut map);
-        }
+    fn load_contacts(&self) -> Result<ContactMap, MessagesError> {
+        let roots = self.address_book_roots.clone();
+        let mut paths = self.address_book_paths.clone();
+        let mut map = open_gate::STORE.run(move || {
+            for root in roots {
+                for path in discover_address_book_paths(&root) {
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+            let mut map = ContactMap::default();
+            for path in paths {
+                load_address_book_db(&path, &mut map);
+            }
+            map
+        })?;
         for (handle, name) in &self.extra_contacts {
             map.insert_override(handle, name);
         }
-        map
+        Ok(map)
     }
 }
 
