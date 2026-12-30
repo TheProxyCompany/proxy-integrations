@@ -12,6 +12,7 @@ use thiserror::Error;
 mod queries;
 use queries::{attachment_by_id, participants_by_chat, query_messages};
 mod attachment;
+pub mod link_card;
 mod send;
 pub use send::{ReviewedMessage, SendReceipt, SendRequest, SentAttachment};
 

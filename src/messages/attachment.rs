@@ -10,7 +10,7 @@ pub(super) struct Attachment {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) use native::{review_bytes, stage_reviewed, validate_attachment};
+pub(super) use native::{discard_staged, review_bytes, stage_reviewed, validate_attachment};
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn stage_reviewed(
@@ -40,6 +40,9 @@ pub(super) fn review_bytes(_: &mut Attachment) -> io::Result<(String, &'static s
         "Messages attachments require macOS",
     ))
 }
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn discard_staged(_: &Path) {}
 
 #[cfg(target_os = "macos")]
 mod native {
@@ -369,5 +372,36 @@ mod native {
             let _ = fs::remove_dir_all(directory);
         }
         result
+    }
+
+    /// Removes the staged copy once the transfer has reached a verdict, so a
+    /// resolved send does not leave the reviewed bytes on disk until the next
+    /// sweep. Only a directory this module created is removed.
+    pub(in crate::messages) fn discard_staged(staged: &Path) {
+        let Some(directory) = staged.parent() else {
+            return;
+        };
+        let Some(name) = directory.file_name() else {
+            return;
+        };
+        if !name.as_bytes().starts_with(STAGING_PREFIX.as_bytes()) {
+            return;
+        }
+        let Some(root) = directory.parent() else {
+            return;
+        };
+        if root
+            .file_name()
+            .map(|it| it != ".proxy-staging")
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let Ok(metadata) = fs::symlink_metadata(directory) else {
+            return;
+        };
+        if metadata.is_dir() {
+            let _ = fs::remove_dir_all(directory);
+        }
     }
 }
