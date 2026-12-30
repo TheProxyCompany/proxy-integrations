@@ -9,8 +9,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::mcp::accounts::mail_host::MailHost;
+pub use crate::mcp::accounts::toolbox::calendar::{
+    deliver_calendar_create_event, staged_calendar_sha256, CalendarApprovalHost,
+    CalendarCreateEventRequest,
+};
 use proxy_node_server::mcp_protocol::{
-    ServerInfo, ToolCallRequest, ToolCallResult, ToolDefinition,
+    ServerInfo, ToolCallRequest, ToolCallResult, ToolDefinition, ToolGrant,
 };
 use proxy_node_server::mcp_server::McpToolSurface;
 
@@ -21,6 +25,7 @@ pub struct MailToolSurface {
 
 pub struct CalendarToolSurface {
     tools: Vec<ToolDefinition>,
+    host: Option<Arc<dyn CalendarApprovalHost>>,
 }
 
 pub struct HealthToolSurface {
@@ -59,6 +64,14 @@ impl CalendarToolSurface {
     pub fn new() -> Self {
         Self {
             tools: toolbox::calendar::tools(),
+            host: None,
+        }
+    }
+
+    pub fn with_host(host: Arc<dyn CalendarApprovalHost>) -> Self {
+        Self {
+            tools: toolbox::calendar::tools(),
+            host: Some(host),
         }
     }
 }
@@ -85,6 +98,24 @@ impl McpToolSurface for MailToolSurface {
 
     fn session_prefix(&self) -> &'static str {
         "mail-session-"
+    }
+
+    fn participant_grant(&self, _: &str) -> ToolGrant {
+        ToolGrant::Seat
+    }
+
+    fn allows_unattributed_owner(&self) -> bool {
+        false
+    }
+
+    fn harness_seat_may_call(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "mail_list_accounts"
+                | "mail_list_folders"
+                | "mail_search_messages"
+                | "mail_get_message"
+        )
     }
 
     fn server_info(&self) -> ServerInfo {
@@ -121,6 +152,24 @@ impl McpToolSurface for CalendarToolSurface {
         "calendar-session-"
     }
 
+    fn participant_grant(&self, _: &str) -> ToolGrant {
+        ToolGrant::Seat
+    }
+
+    fn allows_unattributed_owner(&self) -> bool {
+        false
+    }
+
+    fn harness_seat_may_call(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "calendar_list_accounts"
+                | "calendar_list_calendars"
+                | "calendar_list_events"
+                | "calendar_search_events"
+        )
+    }
+
     fn server_info(&self) -> ServerInfo {
         ServerInfo {
             name: "calendar".to_string(),
@@ -139,7 +188,7 @@ impl McpToolSurface for CalendarToolSurface {
         agent_id: Option<String>,
         participant_id: Option<String>,
     ) -> ToolCallResult {
-        tools::handle_calendar_tool_call(call, agent_id, participant_id).await
+        tools::handle_calendar_tool_call(call, self.host.clone(), agent_id, participant_id).await
     }
 }
 
