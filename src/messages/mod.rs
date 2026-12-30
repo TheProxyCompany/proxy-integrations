@@ -11,8 +11,9 @@ use thiserror::Error;
 
 mod queries;
 use queries::{attachment_by_id, participants_by_chat, query_messages};
+mod attachment;
 mod send;
-pub use send::{SendReceipt, SendRequest, SentAttachment};
+pub use send::{ReviewedMessage, SendReceipt, SendRequest, SentAttachment};
 
 const APPLE_EPOCH_UNIX_SECONDS: i64 = 978_307_200;
 const DEFAULT_LIMIT: usize = 50;
@@ -63,6 +64,8 @@ pub struct ChatSummary {
     pub guid: String,
     pub identifier: Option<String>,
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub is_group: bool,
     pub service: Option<String>,
     pub participants: Vec<String>,
     pub participant_names: Vec<ParticipantInfo>,
@@ -93,6 +96,8 @@ pub struct ReplySummary {
     pub guid: String,
     pub sender: Option<String>,
     pub sender_name: Option<String>,
+    #[serde(default)]
+    pub is_from_me: bool,
     pub text: String,
 }
 
@@ -121,6 +126,8 @@ pub struct MessageRecord {
     pub chat_guid: String,
     pub chat_identifier: Option<String>,
     pub chat_display_name: Option<String>,
+    #[serde(default)]
+    pub is_group: bool,
     pub sender: Option<String>,
     pub sender_name: Option<String>,
     pub service: Option<String>,
@@ -323,6 +330,7 @@ impl MessagesStore {
                     guid: row.get(1)?,
                     identifier: row.get(2)?,
                     display_name: row.get(3)?,
+                    is_group: false,
                     service: row.get(4)?,
                     participants: Vec::new(),
                     participant_names: Vec::new(),
@@ -343,6 +351,7 @@ impl MessagesStore {
                     name: contacts.resolve(handle),
                 })
                 .collect();
+            chat.is_group = is_group_chat(&chat.guid, chat.participants.len());
             if chat.display_name.is_none() && chat.participant_names.len() == 1 {
                 chat.display_name = chat.participant_names[0].name.clone();
             }
@@ -631,6 +640,10 @@ fn validate_range(query: &MessageQuery) -> Result<(), MessagesError> {
         ));
     }
     Ok(())
+}
+
+pub(super) fn is_group_chat(guid: &str, participant_count: usize) -> bool {
+    participant_count > 1 || guid.contains(";+;")
 }
 
 fn normalized(value: Option<&str>) -> Option<&str> {
