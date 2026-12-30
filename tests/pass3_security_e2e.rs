@@ -40,8 +40,8 @@ fn mail_calendar_and_messages_surfaces_enforce_symmetric_read_only_seat_grants()
     ] {
         assert_eq!(
             surface.participant_grant("seat-1"),
-            ToolGrant::Seat,
-            "{name} must bind participants to ToolGrant::Seat"
+            ToolGrant::Writer,
+            "{name} must bind local participants to a writer grant so they can propose"
         );
         assert!(
             !surface.allows_unattributed_owner(),
@@ -61,8 +61,8 @@ fn mail_calendar_and_messages_surfaces_enforce_symmetric_read_only_seat_grants()
             "Seat must not call {denied}"
         );
         assert!(
-            !mail.grant_allows(ToolGrant::Writer, denied),
-            "Writer must not call {denied}"
+            mail.grant_allows(ToolGrant::Writer, denied),
+            "a writer must be able to propose {denied} through the approval host"
         );
         assert!(
             mail.grant_allows(ToolGrant::Full, denied),
@@ -82,7 +82,7 @@ fn mail_calendar_and_messages_surfaces_enforce_symmetric_read_only_seat_grants()
     }
 
     assert!(!calendar.grant_allows(ToolGrant::Seat, "calendar_create_event"));
-    assert!(!calendar.grant_allows(ToolGrant::Writer, "calendar_create_event"));
+    assert!(calendar.grant_allows(ToolGrant::Writer, "calendar_create_event"));
     assert!(calendar.grant_allows(ToolGrant::Full, "calendar_create_event"));
     for read_tool in [
         "calendar_list_accounts",
@@ -97,7 +97,7 @@ fn mail_calendar_and_messages_surfaces_enforce_symmetric_read_only_seat_grants()
     }
 
     assert!(!messages.grant_allows(ToolGrant::Seat, "messages_send"));
-    assert!(!messages.grant_allows(ToolGrant::Writer, "messages_send"));
+    assert!(messages.grant_allows(ToolGrant::Writer, "messages_send"));
     assert!(messages.grant_allows(ToolGrant::Full, "messages_send"));
     for read_tool in [
         "messages_check_access",
@@ -330,4 +330,82 @@ fn messages_send_rejects_hardlinks_and_enforces_review_to_send_sha256_integrity(
         !*runner_called.lock().unwrap(),
         "runner must not run on digest mismatch"
     );
+}
+
+/// The node server composes the grant as min(tunnel, participant, requested).
+/// A local party seat arrives with no tunnel principal, so it lands on Writer and
+/// may propose a Move-gated write. A guest arrives through the tunnel, which caps
+/// it at Seat or Nothing, so the same tool stays out of reach.
+#[test]
+fn a_local_writer_seat_reaches_the_move_gated_write_tools_and_a_guest_cannot() {
+    let mail = MailToolSurface::new();
+    let calendar = CalendarToolSurface::new();
+    let messages = MessagesToolSurface::new(Arc::new(DummyMessageHost));
+
+    for (name, surface) in [
+        ("mail", &mail as &dyn McpToolSurface),
+        ("calendar", &calendar as &dyn McpToolSurface),
+        ("messages", &messages as &dyn McpToolSurface),
+    ] {
+        let participant = surface.participant_grant("participant-1");
+
+        // Local seat: loopback, no tunnel principal, writer policy header.
+        let local = ToolGrant::Full
+            .narrowed_to(participant)
+            .narrowed_to(ToolGrant::Writer);
+        // Remote guest: the tunnel caps the same participant at Seat.
+        let guest = ToolGrant::Seat
+            .narrowed_to(participant)
+            .narrowed_to(ToolGrant::Writer);
+        // Remote party seat: party scope denies everything.
+        let party_guest = ToolGrant::Nothing
+            .narrowed_to(participant)
+            .narrowed_to(ToolGrant::Writer);
+
+        assert_eq!(
+            local,
+            ToolGrant::Writer,
+            "{name}: a local seat must land on the writer grant"
+        );
+        assert_eq!(
+            guest,
+            ToolGrant::Seat,
+            "{name}: a guest must stay capped at the seat grant"
+        );
+        assert_eq!(
+            party_guest,
+            ToolGrant::Nothing,
+            "{name}: a party guest must stay denied"
+        );
+
+        for write_tool in write_tools(name) {
+            assert!(
+                surface.grant_allows(local, write_tool),
+                "{name}: a local writer must reach the Move-gated {write_tool}"
+            );
+            assert!(
+                !surface.grant_allows(guest, write_tool),
+                "{name}: a guest must not reach {write_tool}"
+            );
+            assert!(
+                !surface.grant_allows(party_guest, write_tool),
+                "{name}: a party guest must not reach {write_tool}"
+            );
+        }
+    }
+}
+
+fn write_tools(surface: &str) -> &'static [&'static str] {
+    match surface {
+        "mail" => &[
+            "mail_send",
+            "mail_reply",
+            "mail_create_draft",
+            "mail_update_draft",
+            "mail_delete_draft",
+        ],
+        "calendar" => &["calendar_create_event"],
+        "messages" => &["messages_send"],
+        other => panic!("unknown surface {other}"),
+    }
 }
