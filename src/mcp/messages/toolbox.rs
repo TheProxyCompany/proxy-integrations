@@ -36,7 +36,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
         tool(
             "messages_get_recent",
             "Read Recent Messages",
-            "Read recent macOS Messages newest-first. Filter by stable chat GUID/identifier, phone number, or email. Automatically populates sender_name, inline reply context (reply_to_guid, reply_to), @mentions from attributedBody (mentions), aggregated tapbacks on target messages (reactions), tapback events (reaction), and attachment metadata.",
+            "Read recent macOS Messages newest-first. Filter by stable chat GUID/identifier, phone number, or email. Automatically populates is_group, sender_name, inline reply context (reply_to_guid, reply_to including reply_to.is_from_me and reply_to.sender_name), @mentions from attributedBody (mentions), aggregated tapbacks on target messages (reactions), tapback events (reaction), and attachment metadata. In group chats, verify whether a reply targets the owner (reply_to.is_from_me == true) or another participant before acting, and abstain when attribution is ambiguous.",
             message_query_schema(false),
             read_only_annotations(),
         ),
