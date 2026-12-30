@@ -5,6 +5,34 @@ pub(super) fn query_messages(
     query: &MessageQuery,
     contacts: &ContactMap,
 ) -> Result<Vec<MessageRecord>, MessagesError> {
+    let (mut sql, mut values) = message_select(conn, query);
+    push_page(
+        &mut sql,
+        &mut values,
+        bounded_limit(query.limit),
+        query.offset,
+    );
+    load_messages(conn, &sql, values, contacts)
+}
+
+/// Rows whose plain text, subject, or typedstream body may contain the term.
+/// The typedstream check is a prefilter over the raw blob, so callers confirm
+/// each row against the decoded text before returning it.
+pub(super) fn search_candidates(
+    conn: &Connection,
+    query: &MessageQuery,
+    contacts: &ContactMap,
+    term: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<MessageRecord>, MessagesError> {
+    let (mut sql, mut values) = message_select(conn, query);
+    push_text_match(&mut sql, &mut values, term);
+    push_page(&mut sql, &mut values, limit, offset);
+    load_messages(conn, &sql, values, contacts)
+}
+
+fn message_select(conn: &Connection, query: &MessageQuery) -> (String, Vec<SqlValue>) {
     let originator_guid_expr = if has_column(conn, "message", "thread_originator_guid") {
         "NULLIF(m.thread_originator_guid, '')"
     } else {
@@ -59,11 +87,46 @@ pub(super) fn query_messages(
         sql.push_str(&format!(" AND {} < ?", normalized_date_sql("m.date")));
         values.push(SqlValue::Integer(to_apple_nanoseconds(until)));
     }
-    sql.push_str(" ORDER BY CAST(m.date AS INTEGER) DESC, m.ROWID DESC LIMIT ? OFFSET ?");
-    values.push(SqlValue::Integer(bounded_limit(query.limit) as i64));
-    values.push(SqlValue::Integer(query.offset as i64));
+    (sql, values)
+}
 
-    let mut statement = conn.prepare(&sql)?;
+fn push_text_match(sql: &mut String, values: &mut Vec<SqlValue>, term: &str) {
+    let needle = term.trim().to_lowercase();
+    let raw = term.trim().to_string();
+    sql.push_str(concat!(
+        " AND (INSTR(LOWER(COALESCE(m.text, '')), ?) > 0",
+        " OR INSTR(COALESCE(m.text, ''), ?) > 0",
+        " OR INSTR(LOWER(COALESCE(m.subject, '')), ?) > 0",
+        " OR INSTR(COALESCE(m.subject, ''), ?) > 0",
+        " OR (COALESCE(m.text, '') = ''",
+        " AND (INSTR(LOWER(CAST(m.attributedBody AS TEXT)), ?) > 0",
+        " OR INSTR(CAST(m.attributedBody AS TEXT), ?) > 0)))",
+    ));
+    for value in [
+        needle.clone(),
+        raw.clone(),
+        needle.clone(),
+        raw.clone(),
+        needle,
+        raw,
+    ] {
+        values.push(SqlValue::Text(value));
+    }
+}
+
+fn push_page(sql: &mut String, values: &mut Vec<SqlValue>, limit: usize, offset: usize) {
+    sql.push_str(" ORDER BY CAST(m.date AS INTEGER) DESC, m.ROWID DESC LIMIT ? OFFSET ?");
+    values.push(SqlValue::Integer(limit as i64));
+    values.push(SqlValue::Integer(offset as i64));
+}
+
+fn load_messages(
+    conn: &Connection,
+    sql: &str,
+    values: Vec<SqlValue>,
+    contacts: &ContactMap,
+) -> Result<Vec<MessageRecord>, MessagesError> {
+    let mut statement = conn.prepare(sql)?;
     let mut rows = statement.query(params_from_iter(values))?;
     let mut messages = Vec::new();
     let mut seen = HashSet::new();

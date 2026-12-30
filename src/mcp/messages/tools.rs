@@ -27,7 +27,7 @@ pub(super) async fn handle_tool_call(
             })
             .await
         }
-        "messages_get_recent" => match message_query(&args, Duration::hours(24)) {
+        "messages_get_recent" => match message_query(&args, Some(Duration::hours(24))) {
             Ok(query) => {
                 blocking_store(move |store| {
                     let mut messages = store.messages(query)?;
@@ -42,7 +42,7 @@ pub(super) async fn handle_tool_call(
             let Some(term) = string_arg(&args, "query") else {
                 return ToolCallResult::error("query is required");
             };
-            match message_query(&args, Duration::days(30)) {
+            match message_query(&args, None) {
                 Ok(query) => {
                     blocking_store(move |store| {
                         let mut messages = store.search(&term, query)?;
@@ -54,7 +54,7 @@ pub(super) async fn handle_tool_call(
                 Err(error) => ToolCallResult::error(error),
             }
         }
-        "messages_list_attachments" => match message_query(&args, Duration::days(30)) {
+        "messages_list_attachments" => match message_query(&args, Some(Duration::days(30))) {
             Ok(query) => blocking_store(move |store| store.attachments(query)).await,
             Err(error) => ToolCallResult::error(error),
         },
@@ -240,10 +240,10 @@ async fn call_bridge(command: &str, args: Value) -> ToolCallResult {
     }
 }
 
-fn message_query(args: &Value, default_window: Duration) -> Result<MessageQuery, String> {
+fn message_query(args: &Value, default_window: Option<Duration>) -> Result<MessageQuery, String> {
     let since = match string_arg(args, "since") {
         Some(value) => Some(parse_datetime("since", &value)?),
-        None => Some(Utc::now() - default_window),
+        None => default_window.map(|window| Utc::now() - window),
     };
     let until = string_arg(args, "until")
         .map(|value| parse_datetime("until", &value))

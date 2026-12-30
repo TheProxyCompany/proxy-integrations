@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod queries;
-use queries::{attachment_by_id, participants_by_chat, query_messages};
+use queries::{attachment_by_id, participants_by_chat, query_messages, search_candidates};
 mod attachment;
 mod send;
 pub use send::{ReviewedMessage, SendReceipt, SendRequest, SentAttachment};
@@ -18,7 +18,7 @@ pub use send::{ReviewedMessage, SendReceipt, SendRequest, SentAttachment};
 const APPLE_EPOCH_UNIX_SECONDS: i64 = 978_307_200;
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
-const SEARCH_SCAN_LIMIT: usize = 5_000;
+const SEARCH_CANDIDATE_PAGE: usize = 500;
 const MAX_INLINE_ATTACHMENT_BYTES: usize = 5_000_000;
 const MENTION_KEY: &[u8] = b"__kIMMentionConfirmedMention";
 
@@ -369,34 +369,51 @@ impl MessagesStore {
     pub fn search(
         &self,
         term: &str,
-        mut query: MessageQuery,
+        query: MessageQuery,
     ) -> Result<Vec<MessageRecord>, MessagesError> {
-        let needle = term.trim().to_lowercase();
-        if needle.is_empty() {
+        let trimmed = term.trim();
+        if trimmed.is_empty() {
             return Err(MessagesError::InvalidArgument(
                 "search term cannot be empty".to_string(),
             ));
         }
         validate_range(&query)?;
-        let requested_limit = bounded_limit(query.limit);
-        let requested_offset = query.offset;
-        query.limit = SEARCH_SCAN_LIMIT;
-        query.offset = 0;
+        let needle = trimmed.to_lowercase();
+        let limit = bounded_limit(query.limit);
         let conn = self.open()?;
         let contacts = self.load_contacts();
-        let messages = query_messages(&conn, &query, &contacts)?;
-        Ok(messages
-            .into_iter()
-            .filter(|message| {
-                message.text.to_lowercase().contains(&needle)
-                    || message
-                        .subject
-                        .as_deref()
-                        .is_some_and(|subject| subject.to_lowercase().contains(&needle))
-            })
-            .skip(requested_offset)
-            .take(requested_limit)
-            .collect())
+        let mut matches = Vec::new();
+        let mut skipped = 0usize;
+        let mut cursor = 0usize;
+        loop {
+            let candidates = search_candidates(
+                &conn,
+                &query,
+                &contacts,
+                trimmed,
+                SEARCH_CANDIDATE_PAGE,
+                cursor,
+            )?;
+            let fetched = candidates.len();
+            for message in candidates {
+                if !message_matches(&message, &needle) {
+                    continue;
+                }
+                if skipped < query.offset {
+                    skipped += 1;
+                    continue;
+                }
+                matches.push(message);
+                if matches.len() >= limit {
+                    return Ok(matches);
+                }
+            }
+            if fetched < SEARCH_CANDIDATE_PAGE {
+                break;
+            }
+            cursor += fetched;
+        }
+        Ok(matches)
     }
 
     pub fn attachments(&self, query: MessageQuery) -> Result<Vec<Attachment>, MessagesError> {
@@ -627,6 +644,14 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
     };
     let found = rows.flatten().any(|col| col.eq_ignore_ascii_case(column));
     found
+}
+
+fn message_matches(message: &MessageRecord, needle: &str) -> bool {
+    message.text.to_lowercase().contains(needle)
+        || message
+            .subject
+            .as_deref()
+            .is_some_and(|subject| subject.to_lowercase().contains(needle))
 }
 
 fn validate_range(query: &MessageQuery) -> Result<(), MessagesError> {
