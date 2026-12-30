@@ -432,7 +432,11 @@ impl MessagesStore {
         let max_bytes = inline_limit.unwrap_or(MAX_INLINE_ATTACHMENT_BYTES);
         let (base64, truncated) = match attachment.path.as_deref().filter(|_| attachment.exists) {
             Some(path) if attachment.size_bytes <= max_bytes as u64 => {
-                let bytes = std::fs::read(path)?;
+                use std::io::Read;
+                let path = path.to_owned();
+                let mut file = open_gate::STORE.run(move || std::fs::File::open(path))??;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
                 (
                     Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
                     false,
@@ -451,42 +455,41 @@ impl MessagesStore {
     fn open(&self) -> Result<Connection, MessagesError> {
         let path = self.path.clone();
         open_gate::STORE.run(move || {
-            if !path.is_file() {
-                return Err(MessagesError::DatabaseNotFound(path));
+            match std::fs::metadata(&path) {
+                Ok(info) if info.is_dir() => return Err(MessagesError::DatabaseNotFound(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(MessagesError::DatabaseNotFound(path))
+                }
+                // Let SQLite report access failures rather than mistaking them for missing history.
+                _ => {}
             }
-            // Read-only without `immutable=1`: Messages writes through WAL, and an
-            // immutable connection would silently miss live rows in that WAL.
-            let conn = Connection::open_with_flags(
-                &path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                    | OpenFlags::SQLITE_OPEN_URI,
-            )?;
-            conn.busy_timeout(Duration::from_secs(2))?;
-            conn.pragma_update(None, "query_only", true)?;
-            // Force SQLite to open WAL and shared memory before leaving the gate.
-            conn.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))?;
-            Ok(conn)
+            open_read_only(&path, Duration::from_secs(2)).map_err(Into::into)
         })?
     }
 
     fn load_contacts(&self) -> Result<ContactMap, MessagesError> {
-        let roots = self.address_book_roots.clone();
-        let mut paths = self.address_book_paths.clone();
-        let mut map = open_gate::STORE.run(move || {
-            for root in roots {
-                for path in discover_address_book_paths(&root) {
-                    if !paths.contains(&path) {
-                        paths.push(path);
+        let mut map = ContactMap::default();
+        if !self.address_book_roots.is_empty() || !self.address_book_paths.is_empty() {
+            let roots = self.address_book_roots.clone();
+            let mut paths = self.address_book_paths.clone();
+            let books = open_gate::CONTACTS.run(move || {
+                for root in roots {
+                    for path in discover_address_book_paths(&root) {
+                        if !paths.contains(&path) {
+                            paths.push(path);
+                        }
                     }
                 }
+                paths
+                    .into_iter()
+                    .filter(|path| path.is_file())
+                    .filter_map(|path| open_read_only(&path, Duration::from_secs(1)).ok())
+                    .collect::<Vec<_>>()
+            })?;
+            for book in books {
+                load_address_book_db(&book, &mut map);
             }
-            let mut map = ContactMap::default();
-            for path in paths {
-                load_address_book_db(&path, &mut map);
-            }
-            map
-        })?;
+        }
         for (handle, name) in &self.extra_contacts {
             map.insert_override(handle, name);
         }
@@ -524,21 +527,21 @@ fn discover_address_book_paths(base_dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn load_address_book_db(path: &Path, map: &mut ContactMap) {
-    if !path.is_file() {
-        return;
-    }
-    let Ok(conn) = Connection::open_with_flags(
+fn open_read_only(path: &Path, busy_timeout: Duration) -> rusqlite::Result<Connection> {
+    // Keep live WAL rows visible and open WAL/shared memory under the gate.
+    let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI,
-    ) else {
-        return;
-    };
-    let _ = conn.busy_timeout(Duration::from_secs(1));
-    let _ = conn.pragma_update(None, "query_only", true);
+    )?;
+    conn.busy_timeout(busy_timeout)?;
+    conn.pragma_update(None, "query_only", true)?;
+    conn.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))?;
+    Ok(conn)
+}
 
+fn load_address_book_db(conn: &Connection, map: &mut ContactMap) {
     if let Ok(mut stmt) = conn.prepare(
         r#"SELECT r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZATION, r.ZNICKNAME, p.ZFULLNUMBER
            FROM ZABCDRECORD r

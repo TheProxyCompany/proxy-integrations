@@ -1,6 +1,7 @@
-//! Only the dedicated worker enters a potentially stalled privacy check. A
-//! timeout releases callers, never the worker's slot. Queries own their
-//! connections after open and do not run under this deadline.
+//! STORE guards chat.db and attachment opens. CONTACTS guards AddressBook
+//! discovery and opens, plus Swift contact lookups. SQLite queries and file
+//! reads run after admission, outside the open budget. Expiration releases
+//! callers but never frees a slot until its worker actually returns.
 use super::MessagesError;
 use std::sync::{mpsc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -33,20 +34,12 @@ impl OpenGate {
         &'static self,
         read: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, MessagesError> {
-        let deadline = Instant::now() + TIMEOUT;
         let mut state = self.state.lock().unwrap();
         loop {
             let now = Instant::now();
-            if now >= deadline {
-                return Err(MessagesError::StoreTimedOut);
-            }
             match *state {
                 State::Reading(end) if end > now => {
-                    state = self
-                        .changed
-                        .wait_timeout(state, end.min(deadline) - now)
-                        .unwrap()
-                        .0;
+                    state = self.changed.wait_timeout(state, end - now).unwrap().0;
                 }
                 State::Ready => break,
                 State::Cooling(end) if now >= end => break,
@@ -54,6 +47,8 @@ impl OpenGate {
             }
         }
         let (tx, rx) = mpsc::channel();
+        // Time spent waiting for another open is not a stalled syscall.
+        let deadline = Instant::now() + TIMEOUT;
         *state = State::Reading(deadline);
         let worker = std::thread::Builder::new()
             .name("messages-access".into())

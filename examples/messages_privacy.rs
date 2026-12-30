@@ -41,7 +41,7 @@ fn main() {
                 assert!(status.success());
                 return;
             }
-            if start.elapsed() > Duration::from_secs(60) {
+            if start.elapsed() > Duration::from_secs(100) {
                 child.kill().unwrap();
                 child.wait().unwrap();
                 panic!("privacy exercise stalled");
@@ -56,9 +56,11 @@ fn main() {
         .canonicalize()
         .unwrap()
         .starts_with(home.join("Fixture.app").canonicalize().unwrap()));
-    let db = home.join("chat.db");
-    let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute_batch("PRAGMA journal_mode=WAL;
+    let app = home.join("Fixture.app").canonicalize().unwrap();
+    let messages = thread::spawn(move || {
+        let db = home.join("chat.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL;
     CREATE TABLE chat(ROWID INTEGER PRIMARY KEY, guid, chat_identifier, display_name, service_name);
     CREATE TABLE chat_message_join(chat_id, message_id);
     CREATE TABLE chat_handle_join(chat_id, handle_id);
@@ -69,42 +71,69 @@ fn main() {
     INSERT INTO chat VALUES(1,'fixture','fixture','fixture','iMessage');
     INSERT INTO message(guid,date,text,is_from_me) VALUES('synthetic',1000000000,'fixture',1);
     INSERT INTO chat_message_join VALUES(1,1);").unwrap();
-    let store = MessagesStore::new(db).with_address_book_paths([]);
-    let begin = Barrier::new(3);
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            begin.wait();
-            assert_eq!(store.chats(1, 0).unwrap().len(), 1);
+        let store = MessagesStore::new(db).with_address_book_paths([]);
+        let begin = Barrier::new(3);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                begin.wait();
+                assert_eq!(store.chats(1, 0).unwrap().len(), 1);
+            });
+            scope.spawn(|| {
+                begin.wait();
+                assert_eq!(store.messages(MessageQuery::default()).unwrap().len(), 1);
+            });
+            scope.spawn(|| {
+                begin.wait();
+                assert_eq!(
+                    store
+                        .search("fixture", MessageQuery::default())
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            });
         });
-        scope.spawn(|| {
-            begin.wait();
-            assert_eq!(store.messages(MessageQuery::default()).unwrap().len(), 1);
-        });
-        scope.spawn(|| {
-            begin.wait();
+        println!("Three concurrent WAL reads completed");
+        let book = home.join("AddressBook-v22.abcddb");
+        rusqlite::Connection::open(&book).unwrap().execute_batch("
+        CREATE TABLE ZABCDEMAILADDRESS(ZOWNER,ZADDRESSNORMALIZED);
+        INSERT INTO ZABCDEMAILADDRESS VALUES(1,'fixture@example.org');
+        CREATE VIEW ZABCDRECORD AS SELECT 1 Z_PK,'Fixture' ZFIRSTNAME,NULL ZLASTNAME,NULL ZORGANIZATION,NULL ZNICKNAME
+        WHERE (WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<20000000) SELECT max(x) FROM n)>0;").unwrap();
+        let contacts = store.clone().with_address_book_paths([book]);
+        let address = thread::spawn(move || {
+            let start = Instant::now();
             assert_eq!(
-                store
-                    .search("fixture", MessageQuery::default())
-                    .unwrap()
-                    .len(),
-                1
+                contacts
+                    .resolve_contact_name("fixture@example.org")
+                    .as_deref(),
+                Some("Fixture")
             );
+            println!("AddressBook scan completed in {:?}", start.elapsed());
+            assert!(start.elapsed() > Duration::from_millis(3500));
         });
-    });
-    println!("Three concurrent WAL reads completed");
-    // A computed view forces real SQLite work after the WAL opens.
-    conn.execute_batch(
-        "ALTER TABLE message RENAME TO rows;
+        // A computed view forces real SQLite work after the WAL opens.
+        conn.execute_batch(
+            "ALTER TABLE message RENAME TO rows;
     CREATE VIEW message AS SELECT ROWID AS ROWID, * FROM rows WHERE
     (WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<30000000)
     SELECT max(x) FROM n)>0;",
-    )
-    .unwrap();
-    let start = Instant::now();
-    assert_eq!(store.chats(1, 0).unwrap()[0].message_count, 1);
-    println!("Slow WAL read completed in {:?}", start.elapsed());
-    assert!(start.elapsed() > Duration::from_secs(3));
-    let bridge = thread::spawn(contacts_burst);
+        )
+        .unwrap();
+        let start = Instant::now();
+        assert_eq!(store.chats(1, 0).unwrap()[0].message_count, 1);
+        println!("Slow WAL read completed in {:?}", start.elapsed());
+        assert!(start.elapsed() > Duration::from_secs(3));
+        conn.execute_batch(
+            "DROP VIEW message; ALTER TABLE rows RENAME TO message;
+        ALTER TABLE chat ADD COLUMN room_name;
+        ALTER TABLE message ADD COLUMN cache_has_attachments;
+        ALTER TABLE message ADD COLUMN error;",
+        )
+        .unwrap();
+        address.join().unwrap();
+        contacts_burst(store);
+    });
     let begin = Barrier::new(8);
     let start = Instant::now();
     thread::scope(|scope| {
@@ -140,7 +169,7 @@ fn main() {
         &plist,
         format!(
             "<plist version=\"1.0\"><dict><key>file://{}/</key><dict/></dict></plist>",
-            home.join("Fixture.app").canonicalize().unwrap().display()
+            app.display()
         ),
     )
     .unwrap();
@@ -151,7 +180,7 @@ fn main() {
     assert!(capture_blocked_reason().is_none());
     fs::remove_file(plist).unwrap();
     assert!(capture_blocked_reason().is_none());
-    bridge.join().unwrap();
+    messages.join().unwrap();
     println!("Consent timeout, cooldown, missing cache and recorded latch verified");
 }
 #[cfg(not(target_os = "macos"))]
@@ -160,7 +189,7 @@ fn main() {
 }
 
 #[cfg(target_os = "macos")]
-fn contacts_burst() {
+fn contacts_burst(store: proxy_integrations::messages::MessagesStore) {
     use proxy_integrations::{
         bridge::register_swift_bridge,
         mcp::messages::{MessageApprovalHost, MessagesToolSurface},
@@ -194,8 +223,12 @@ fn contacts_burst() {
     static RELEASE: Barrier = Barrier::new(2);
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     extern "C" fn bridge(_: *const c_char, _: *const c_char) -> *mut c_char {
-        if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
-            RELEASE.wait();
+        match CALLS.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => std::thread::sleep(Duration::from_millis(1700)),
+            3 => {
+                RELEASE.wait();
+            }
+            _ => {}
         }
         // The bridge contract transfers a malloc-owned string to the caller.
         unsafe { libc::strdup(c"{}".as_ptr()) }
@@ -211,6 +244,16 @@ fn contacts_burst() {
     };
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let start = Instant::now();
+        let first = tokio::spawn(call());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_ne!(call().await.is_error, Some(true));
+        assert_ne!(first.await.unwrap().is_error, Some(true));
+        assert_ne!(call().await.is_error, Some(true));
+        println!(
+            "Two healthy queued lookups plus immediate follow-up in {:?}",
+            start.elapsed()
+        );
+        let start = Instant::now();
         let burst: Vec<_> = (0..8).map(|_| tokio::spawn(call())).collect();
         for task in burst {
             let response = task.await.unwrap();
@@ -223,11 +266,96 @@ fn contacts_burst() {
         let start = Instant::now();
         assert_eq!(call().await.is_error, Some(true));
         assert!(start.elapsed() < Duration::from_millis(100));
-        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 4);
+        let start = Instant::now();
+        assert!(store.check_access().unwrap().readable);
+        println!("Chat access during stalled Contacts: {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_millis(100));
+        let delivery = std::thread::spawn(move || store_stall(store));
         RELEASE.wait();
         tokio::time::sleep(Duration::from_secs(11)).await;
         assert_ne!(call().await.is_error, Some(true));
-        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 5);
+        delivery.join().unwrap();
         println!("One stalled bridge call, one recovery call");
     });
+}
+
+#[cfg(target_os = "macos")]
+fn store_stall(healthy: proxy_integrations::messages::MessagesStore) {
+    use proxy_integrations::messages::{MessagesError, MessagesStore, SendRequest};
+    use std::{
+        fs,
+        process::Command,
+        thread,
+        time::{Duration, Instant},
+    };
+    let path = healthy.path().with_file_name("blocked.db");
+    assert!(Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    let blocked = MessagesStore::new(&path).with_address_book_paths([]);
+    let prepare = |store: &MessagesStore| {
+        store.prepare_send(
+            SendRequest {
+                recipient: "fixture".into(),
+                text: Some("synthetic".into()),
+                attachment_path: None,
+            },
+            |_, _, _| unreachable!(),
+        )
+    };
+    let reviewed = prepare(&healthy).unwrap();
+    let timed_out = |error: MessagesError| {
+        assert!(matches!(error, MessagesError::StoreTimedOut));
+        let text = error.to_string();
+        assert!(
+            text.contains("store did not respond")
+                && text.contains("tccd")
+                && !text.contains("Full Disk Access")
+        );
+    };
+    let start = Instant::now();
+    thread::scope(|scope| {
+        scope.spawn(|| timed_out(blocked.check_access().unwrap_err()));
+        scope.spawn(|| timed_out(prepare(&blocked).unwrap_err()));
+        scope.spawn(|| {
+            timed_out(
+                blocked
+                    .deliver_reviewed_with(&reviewed, None, |_, _, _| unreachable!())
+                    .unwrap_err(),
+            )
+        });
+    });
+    println!(
+        "FIFO store access, prepare and delivery rejected in {:?}",
+        start.elapsed()
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let fast = || {
+        let start = Instant::now();
+        timed_out(healthy.check_access().unwrap_err());
+        println!("Store breaker rejection {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_millis(50));
+    };
+    fast();
+    drop(fs::OpenOptions::new().write(true).open(&path).unwrap());
+    fs::remove_file(&path).unwrap();
+    rusqlite::Connection::open(healthy.path())
+        .unwrap()
+        .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+        .unwrap();
+    thread::sleep(Duration::from_millis(100));
+    fast();
+    thread::sleep(Duration::from_secs(11));
+    assert!(blocked.check_access().unwrap().readable);
+    let reviewed = prepare(&blocked).unwrap();
+    let receipt=blocked.deliver_reviewed_with(&reviewed,None,|_,_,_| {
+        rusqlite::Connection::open(&path).unwrap().execute_batch("INSERT INTO message(text,is_from_me) VALUES('synthetic',1); INSERT INTO chat_message_join VALUES(1,last_insert_rowid());").unwrap();
+        Ok(())
+    }).unwrap();
+    assert!(receipt.success);
+    println!("Store access, preparation and mock delivery recovered");
 }
