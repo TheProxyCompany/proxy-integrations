@@ -393,3 +393,85 @@ fn date_bounds_are_inclusive_since_and_exclusive_until() {
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].guid, "msg-new");
 }
+
+fn insert_ninety_day_old_message_with_attachment(dir: &tempfile::TempDir) -> (String, String) {
+    let path = dir.path().join("chat.db");
+    let conn = Connection::open(&path).unwrap();
+    let old = Utc::now() - ChronoDuration::days(90);
+    conn.execute(
+        "INSERT INTO message VALUES (3, 'msg-ninety', ?1, 'ninety day old note', NULL, 0, 1, 'iMessage', NULL, NULL, NULL, NULL, NULL, NULL)",
+        params![to_apple_nanoseconds(old)],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO chat_message_join VALUES (1, 3);
+         INSERT INTO attachment VALUES (7, 'notes.txt', '/tmp/notes.txt', 'text/plain', 'public.plain-text', 11, 0);
+         INSERT INTO message_attachment_join VALUES (3, 7);",
+    )
+    .unwrap();
+    ("ninety".to_string(), "notes.txt".to_string())
+}
+
+#[test]
+fn a_query_without_since_reaches_messages_older_than_thirty_days() {
+    let (dir, store) = fixture();
+    let (term, _) = insert_ninety_day_old_message_with_attachment(&dir);
+
+    let unbounded = MessageQuery::default();
+    assert!(unbounded.since.is_none(), "a bare query has no lower bound");
+    let found = store.search(&term, unbounded).unwrap();
+    assert_eq!(
+        found.len(),
+        1,
+        "an unbounded search must reach a message from ninety days ago"
+    );
+    assert_eq!(found[0].guid, "msg-ninety");
+
+    let thirty_day_window = MessageQuery {
+        since: Some(Utc::now() - ChronoDuration::days(30)),
+        ..MessageQuery::default()
+    };
+    assert!(
+        store.search(&term, thirty_day_window).unwrap().is_empty(),
+        "an explicit thirty day window must still exclude the old message"
+    );
+}
+
+#[test]
+fn attachments_are_unbounded_unless_since_is_given() {
+    let (dir, store) = fixture();
+    insert_ninety_day_old_message_with_attachment(&dir);
+
+    let oldest_message_id = 3;
+    let unbounded = store.attachments(MessageQuery::default()).unwrap();
+    assert!(
+        unbounded
+            .iter()
+            .any(|item| item.message_id == oldest_message_id),
+        "attachments must reach the ninety day old message by default: {:?}",
+        unbounded
+            .iter()
+            .map(|item| item.message_id)
+            .collect::<Vec<_>>()
+    );
+
+    let bounded = store
+        .attachments(MessageQuery {
+            since: Some(Utc::now() - ChronoDuration::days(30)),
+            ..MessageQuery::default()
+        })
+        .unwrap();
+    assert!(
+        bounded
+            .iter()
+            .all(|item| item.message_id != oldest_message_id),
+        "an explicit window must still hide the old attachment"
+    );
+}
+
+#[test]
+fn the_row_cap_allows_a_thousand_rows() {
+    assert_eq!(bounded_limit(1_000), 1_000);
+    assert_eq!(bounded_limit(5_000), MAX_LIMIT);
+    assert_eq!(MAX_LIMIT, 1_000);
+}
