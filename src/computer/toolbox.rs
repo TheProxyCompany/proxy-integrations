@@ -693,7 +693,7 @@ fn permission_status_result(status: PermissionStatus) -> ToolCallResult {
 /// Screen Recording for it is a hard block with no benefit. Capture tools read
 /// pixels and do demand it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RequiredPermissions {
+struct RequiredPermissions {
     pub accessibility: bool,
     pub screen_recording: bool,
 }
@@ -767,7 +767,7 @@ fn bare_tool_name(name: &str) -> &str {
     name.rsplit_once("__").map_or(name, |(_, bare)| bare)
 }
 
-pub fn required_permissions(name: &str, arguments: Option<&Value>) -> RequiredPermissions {
+fn required_permissions(name: &str, arguments: Option<&Value>) -> RequiredPermissions {
     let name = bare_tool_name(name);
     if NO_GRANT_TOOLS.contains(&name) || name.starts_with("browser_") {
         return RequiredPermissions {
@@ -802,7 +802,7 @@ pub fn required_permissions(name: &str, arguments: Option<&Value>) -> RequiredPe
 }
 
 /// Refuse a call only for the grants it actually needs.
-pub fn permission_gate(
+fn permission_gate(
     status: &PermissionStatus,
     required: RequiredPermissions,
 ) -> Option<ToolCallResult> {
