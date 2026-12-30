@@ -99,9 +99,9 @@ pub fn tools() -> Vec<ToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Provider message ID or thread ID." },
-                    "message_id": { "type": "string", "description": "Alias for id (provider message ID)." },
-                    "thread_id": { "type": "string", "description": "Alias for id (thread ID)." },
+                    "id": { "type": ["string", "integer"], "description": "Provider message ID or thread ID." },
+                    "message_id": { "type": ["string", "integer"], "description": "Alias for id (provider message ID)." },
+                    "thread_id": { "type": ["string", "integer"], "description": "Alias for id (thread ID)." },
                     "provider": { "type": "string", "enum": provider_enum },
                     "account": { "type": "string", "description": "Optional account selector." }
                 },
@@ -749,9 +749,17 @@ pub async fn handle_get_message(args: Value) -> ToolCallResult {
 }
 
 pub async fn handle_get_message_with_host(
-    args: Value,
+    mut args: Value,
     pool: Option<Arc<dyn MailHost>>,
 ) -> ToolCallResult {
+    // Normalize before lookup so the Swift bridge also receives string IDs.
+    for key in ["id", "message_id", "thread_id"] {
+        if let Some(value) = args.get_mut(key) {
+            if value.is_i64() || value.is_u64() {
+                *value = Value::String(value.to_string());
+            }
+        }
+    }
     let local_email = resolve_proxy_ing_account(&pool);
     let Some(id) = args
         .get("id")
@@ -775,7 +783,7 @@ pub async fn handle_get_message_with_host(
         return ToolCallResult::error(format!("Message '{id}' not found in {local_email} mailbox"));
     }
 
-    let mut bridge_args = args.clone();
+    let mut bridge_args = args;
     if let Some(obj) = bridge_args.as_object_mut() {
         obj.entry("id").or_insert_with(|| json!(id));
     }
