@@ -49,9 +49,18 @@ fn mail_calendar_and_messages_surfaces_enforce_symmetric_read_only_seat_grants()
         );
     }
 
+    // mail_reply is dispatched but never declared as a tool, so no agent can
+    // call it today. When it is declared it belongs in this writer set.
+    assert!(
+        !mail
+            .all_tools()
+            .iter()
+            .any(|tool| tool.name == "mail_reply"),
+        "declare mail_reply before promising it, then add it to the writer map"
+    );
+
     for denied in [
         "mail_send",
-        "mail_reply",
         "mail_create_draft",
         "mail_update_draft",
         "mail_delete_draft",
@@ -399,7 +408,6 @@ fn write_tools(surface: &str) -> &'static [&'static str] {
     match surface {
         "mail" => &[
             "mail_send",
-            "mail_reply",
             "mail_create_draft",
             "mail_update_draft",
             "mail_delete_draft",
