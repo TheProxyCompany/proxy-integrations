@@ -440,17 +440,18 @@ fn a_query_without_since_reaches_messages_older_than_thirty_days() {
 #[test]
 fn attachments_are_unbounded_unless_since_is_given() {
     let (dir, store) = fixture();
-    let (_, transfer_name) = insert_ninety_day_old_message_with_attachment(&dir);
+    insert_ninety_day_old_message_with_attachment(&dir);
 
+    let oldest_message_id = 3;
     let unbounded = store.attachments(MessageQuery::default()).unwrap();
     assert!(
         unbounded
             .iter()
-            .any(|item| item.transfer_name == transfer_name),
+            .any(|item| item.message_id == oldest_message_id),
         "attachments must reach the ninety day old message by default: {:?}",
         unbounded
             .iter()
-            .map(|item| item.transfer_name.clone())
+            .map(|item| item.message_id)
             .collect::<Vec<_>>()
     );
 
@@ -463,7 +464,7 @@ fn attachments_are_unbounded_unless_since_is_given() {
     assert!(
         bounded
             .iter()
-            .all(|item| item.transfer_name != transfer_name),
+            .all(|item| item.message_id != oldest_message_id),
         "an explicit window must still hide the old attachment"
     );
 }
