@@ -27,7 +27,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
             json!({
                 "type":"object",
                 "properties":{
-                    "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
+                    "limit":{"type":"integer","minimum":1,"maximum":1000,"default":50},
                     "offset":{"type":"integer","minimum":0,"default":0}
                 }
             }),
@@ -37,21 +37,30 @@ pub fn all_tools() -> Vec<ToolDefinition> {
             "messages_get_recent",
             "Read Recent Messages",
             "Read recent macOS Messages newest-first. Filter by stable chat GUID/identifier, phone number, or email. Automatically populates is_group, sender_name, inline reply context (reply_to_guid, reply_to including reply_to.is_from_me and reply_to.sender_name), @mentions from attributedBody (mentions), aggregated tapbacks on target messages (reactions), tapback events (reaction), and attachment metadata. In group chats, verify whether a reply targets the owner (reply_to.is_from_me == true) or another participant before acting, and abstain when attribution is ambiguous.",
-            message_query_schema(false),
+            message_query_schema(
+                false,
+                "Inclusive RFC3339 timestamp. Defaults to 24 hours ago. Pass an explicit since to widen the window.",
+            ),
             read_only_annotations(),
         ),
         tool(
             "messages_search",
             "Search Messages",
             "Search message bodies and subjects in local macOS Messages history. Includes text stored only in attributedBody typedstreams and automatically populates sender_name, inline reply context (reply_to_guid, reply_to), @mentions (mentions), and aggregated tapbacks (reactions) on every returned message.",
-            message_query_schema(true),
+            message_query_schema(
+                true,
+                "Inclusive RFC3339 timestamp. Unbounded when omitted, so the whole stored history is searched.",
+            ),
             read_only_annotations(),
         ),
         tool(
             "messages_list_attachments",
             "List Message Attachments",
-            "List attachment metadata for recent messages, including HEIC and other original file types. Filter by chat, handle, or date range.",
-            message_query_schema(false),
+            "List attachment metadata for messages, including HEIC and other original file types. Filter by chat, handle, or date range.",
+            message_query_schema(
+                false,
+                "Inclusive RFC3339 timestamp. Unbounded when omitted, so older attachments are listed too.",
+            ),
             read_only_annotations(),
         ),
         tool(
@@ -137,7 +146,7 @@ fn tool(
     }
 }
 
-fn message_query_schema(search: bool) -> serde_json::Value {
+fn message_query_schema(search: bool, since_description: &str) -> serde_json::Value {
     let mut properties = serde_json::Map::from_iter([
         (
             "chat".to_string(),
@@ -149,7 +158,7 @@ fn message_query_schema(search: bool) -> serde_json::Value {
         ),
         (
             "since".to_string(),
-            json!({"type":"string","description":"Inclusive RFC3339 timestamp. Defaults to 24 hours ago for recent reads and 30 days ago for search."}),
+            json!({"type":"string","description":since_description}),
         ),
         (
             "until".to_string(),
@@ -157,7 +166,7 @@ fn message_query_schema(search: bool) -> serde_json::Value {
         ),
         (
             "limit".to_string(),
-            json!({"type":"integer","minimum":1,"maximum":200,"default":50}),
+            json!({"type":"integer","minimum":1,"maximum":1000,"default":50}),
         ),
         (
             "offset".to_string(),

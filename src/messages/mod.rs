@@ -17,7 +17,7 @@ pub use send::{ReviewedMessage, SendReceipt, SendRequest, SentAttachment};
 
 const APPLE_EPOCH_UNIX_SECONDS: i64 = 978_307_200;
 const DEFAULT_LIMIT: usize = 50;
-const MAX_LIMIT: usize = 200;
+const MAX_LIMIT: usize = 1000;
 const SEARCH_SCAN_LIMIT: usize = 5_000;
 const MAX_INLINE_ATTACHMENT_BYTES: usize = 5_000_000;
 const MENTION_KEY: &[u8] = b"__kIMMentionConfirmedMention";
