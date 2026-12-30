@@ -1,8 +1,10 @@
 pub mod bridge;
+pub mod call_history;
 pub mod computer;
 mod error;
 pub mod mcp;
 pub mod messages;
+pub mod timeline;
 mod runtime;
 
 pub use error::{

@@ -174,11 +174,32 @@ pub struct AttachmentContent {
 }
 
 #[derive(Debug, Clone, Default)]
-struct ContactMap {
+pub struct ContactMap {
     by_key: HashMap<String, String>,
 }
 
 impl ContactMap {
+    /// Resolve contact names from this Mac's Address Book databases.
+    pub fn load_for_current_user() -> Self {
+        let mut map = Self::default();
+        let Some(home) = std::env::var_os("HOME") else {
+            return map;
+        };
+        for path in discover_address_book_paths(Path::new(&home)) {
+            load_address_book_db(&path, &mut map);
+        }
+        map
+    }
+
+    /// Resolve contact names from the given Address Book databases.
+    pub fn load_from(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut map = Self::default();
+        for path in paths {
+            load_address_book_db(&path, &mut map);
+        }
+        map
+    }
+
     fn insert(&mut self, handle: &str, name: &str) {
         let Some(clean_name) = normalized(Some(name)) else {
             return;
@@ -199,7 +220,11 @@ impl ContactMap {
         }
     }
 
-    fn resolve(&self, handle: &str) -> Option<String> {
+    pub fn insert_contact(&mut self, handle: &str, name: &str) {
+        self.insert_override(handle, name);
+    }
+
+    pub fn resolve(&self, handle: &str) -> Option<String> {
         for key in contact_lookup_keys(handle) {
             if let Some(name) = self.by_key.get(&key) {
                 return Some(name.clone());
