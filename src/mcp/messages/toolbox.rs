@@ -7,6 +7,11 @@ use proxy_node_server::mcp_protocol::ToolDefinition;
 const NONBLANK_TEXT_PATTERN: &str =
     r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200B\u2028\u2029\u202F\u205F\u3000]";
 
+/// Page size ceiling for the message read tools. Results are newest-first and
+/// `offset` paginates, so this bounds one response, not how far back a caller
+/// may read.
+const MAX_MESSAGE_PAGE: u32 = 1000;
+
 pub fn all_tools() -> Vec<ToolDefinition> {
     let attachment_path = json!({
         "type":"string","minLength":1,"pattern":"^/",
@@ -27,7 +32,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
             json!({
                 "type":"object",
                 "properties":{
-                    "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
+                    "limit":{"type":"integer","minimum":1,"maximum":MAX_MESSAGE_PAGE,"default":50},
                     "offset":{"type":"integer","minimum":0,"default":0}
                 }
             }),
@@ -149,7 +154,7 @@ fn message_query_schema(search: bool) -> serde_json::Value {
         ),
         (
             "since".to_string(),
-            json!({"type":"string","description":"Inclusive RFC3339 timestamp. Defaults to 24 hours ago for recent reads and 30 days ago for search."}),
+            json!({"type":"string","description":"Inclusive RFC3339 timestamp. Omit to read all history; recent reads without a chat or handle filter default to the last 24 hours."}),
         ),
         (
             "until".to_string(),
@@ -157,7 +162,7 @@ fn message_query_schema(search: bool) -> serde_json::Value {
         ),
         (
             "limit".to_string(),
-            json!({"type":"integer","minimum":1,"maximum":200,"default":50}),
+            json!({"type":"integer","minimum":1,"maximum":MAX_MESSAGE_PAGE,"default":50}),
         ),
         (
             "offset".to_string(),
