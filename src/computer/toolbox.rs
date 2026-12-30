@@ -382,6 +382,21 @@ fn ensure_direct_helper_identity(args: &mut Value) {
     obj.insert("_transport_session_id".to_string(), json!(cli_id));
 }
 
+pub fn window_id_for_element_token(token: &str) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        cua_driver_core::snapshot_store::current_runtime_store::<
+            platform_macos::ax::snapshot::AxSnapshot,
+        >()?
+        .window_id_for_token(token)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = token;
+        None
+    }
+}
+
 pub async fn handle_helper_tool_call(name: &str, arguments: Option<Value>) -> ToolCallResult {
     if name == "check_permissions" {
         return handle_permission_check(arguments).await;
