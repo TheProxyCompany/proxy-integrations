@@ -15,6 +15,7 @@ pub(super) use native::{review_bytes, stage_reviewed, validate_attachment};
 #[cfg(not(target_os = "macos"))]
 pub(super) fn stage_reviewed(
     _: &Path,
+    _: &Path,
     _: &str,
     _: &str,
     _: &str,
@@ -153,8 +154,13 @@ mod native {
             .open(path)
             .map_err(|_| invalid("must be an existing readable regular file"))?;
         let metadata = file.metadata().map_err(|_| invalid("must be readable"))?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
-            return Err(invalid("must be a regular file with one link"));
+        if !metadata.is_file() {
+            return Err(invalid("must be a regular file"));
+        }
+        if metadata.nlink() != 1 {
+            return Err(invalid(
+                "cannot be a hardlinked file; copy it to a standalone file and retry",
+            ));
         }
         let resolved = resolved_path(&file).map_err(|_| invalid("could not be resolved"))?;
         if !resolved.is_absolute() || path_is_forbidden(&resolved, data_root) {
@@ -225,13 +231,17 @@ mod native {
         Ok((filename, receipt.mime_type, bytes))
     }
 
-    fn staging_root() -> io::Result<PathBuf> {
+    fn staging_root(chat_db_path: &Path) -> io::Result<PathBuf> {
+        if let Some(parent) = chat_db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            return Ok(parent.join(".proxy-staging"));
+        }
         let home = dirs::home_dir()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Home directory unavailable"))?;
         Ok(home.join("Library/Messages/.proxy-staging"))
     }
 
     pub(in crate::messages) fn stage_reviewed(
+        chat_db_path: &Path,
         source: &Path,
         filename: &str,
         expected_mime: &str,
@@ -266,7 +276,8 @@ mod native {
                 size_bytes: metadata.len(),
             },
         };
-        let staged = stage_in(&mut attachment, &staging_root()?, digest)?;
+        let root = staging_root(chat_db_path)?;
+        let staged = stage_in(&mut attachment, &root, digest)?;
         Ok((staged, attachment.receipt))
     }
 
