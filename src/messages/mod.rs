@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use base64::Engine;
 use chrono::{DateTime, TimeZone, Utc};
-use rusqlite::types::Value as SqlValue;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::{Value as SqlValue, ValueRef as SqlValueRef};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -12,7 +13,7 @@ use thiserror::Error;
 pub(crate) mod open_gate;
 pub use open_gate::OpenGate;
 mod queries;
-use queries::{attachment_by_id, participants_by_chat, query_messages};
+use queries::{attachment_by_id, participants_by_chat, query_messages, search_candidates};
 mod attachment;
 mod send;
 pub use send::{ReviewedMessage, SendReceipt, SendRequest, SentAttachment};
@@ -20,7 +21,7 @@ pub use send::{ReviewedMessage, SendReceipt, SendRequest, SentAttachment};
 const APPLE_EPOCH_UNIX_SECONDS: i64 = 978_307_200;
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
-const SEARCH_SCAN_LIMIT: usize = 5_000;
+const SEARCH_CANDIDATE_PAGE: usize = 500;
 const MAX_INLINE_ATTACHMENT_BYTES: usize = 5_000_000;
 const MENTION_KEY: &[u8] = b"__kIMMentionConfirmedMention";
 
@@ -379,34 +380,56 @@ impl MessagesStore {
     pub fn search(
         &self,
         term: &str,
-        mut query: MessageQuery,
+        query: MessageQuery,
     ) -> Result<Vec<MessageRecord>, MessagesError> {
-        let needle = term.trim().to_lowercase();
-        if needle.is_empty() {
+        let trimmed = term.trim();
+        if trimmed.is_empty() {
             return Err(MessagesError::InvalidArgument(
                 "search term cannot be empty".to_string(),
             ));
         }
         validate_range(&query)?;
-        let requested_limit = bounded_limit(query.limit);
-        let requested_offset = query.offset;
-        query.limit = SEARCH_SCAN_LIMIT;
-        query.offset = 0;
+        let needle = trimmed.to_lowercase();
+        let limit = bounded_limit(query.limit);
         let conn = self.open()?;
         let contacts = self.load_contacts()?;
-        let messages = query_messages(&conn, &query, &contacts)?;
-        Ok(messages
-            .into_iter()
-            .filter(|message| {
-                message.text.to_lowercase().contains(&needle)
-                    || message
-                        .subject
-                        .as_deref()
-                        .is_some_and(|subject| subject.to_lowercase().contains(&needle))
-            })
-            .skip(requested_offset)
-            .take(requested_limit)
-            .collect())
+        let mut matches = Vec::new();
+        let mut seen_guids = HashSet::new();
+        let mut skipped = 0usize;
+        let mut cursor = 0usize;
+        loop {
+            let (candidates, fetched) = search_candidates(
+                &conn,
+                &query,
+                &contacts,
+                trimmed,
+                SEARCH_CANDIDATE_PAGE,
+                cursor,
+            )?;
+            for message in candidates {
+                // A message joined to several chats comes back once per join.
+                // Dedupe across pages, since SQL LIMIT/OFFSET counts joined rows.
+                if !seen_guids.insert(message.guid.clone()) {
+                    continue;
+                }
+                if !message_matches(&message, &needle) {
+                    continue;
+                }
+                if skipped < query.offset {
+                    skipped += 1;
+                    continue;
+                }
+                matches.push(message);
+                if matches.len() >= limit {
+                    return Ok(matches);
+                }
+            }
+            if fetched < SEARCH_CANDIDATE_PAGE {
+                break;
+            }
+            cursor += fetched;
+        }
+        Ok(matches)
     }
 
     pub fn attachments(&self, query: MessageQuery) -> Result<Vec<Attachment>, MessagesError> {
@@ -455,7 +478,7 @@ impl MessagesStore {
 
     fn open(&self) -> Result<Connection, MessagesError> {
         let path = self.path.clone();
-        open_gate::STORE.run(move || {
+        let conn = open_gate::STORE.run(move || {
             match std::fs::metadata(&path) {
                 Ok(info) if info.is_dir() => return Err(MessagesError::DatabaseNotFound(path)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -465,7 +488,48 @@ impl MessagesStore {
                 _ => {}
             }
             open_read_only(&path, Duration::from_secs(2)).map_err(Into::into)
-        })?
+        })??;
+        // SQLite's built-in LOWER folds ASCII only. Search prefilters in SQL and
+        // confirms in Rust with Unicode lowercase, so the prefilter folds with
+        // the same rule to avoid dropping non-ASCII matches.
+        let fold = |ctx: &rusqlite::functions::Context<'_>| {
+            let folded = match ctx.get_raw(0) {
+                SqlValueRef::Null => String::new(),
+                SqlValueRef::Text(bytes) | SqlValueRef::Blob(bytes) => {
+                    String::from_utf8_lossy(bytes).to_lowercase()
+                }
+                SqlValueRef::Integer(value) => value.to_string(),
+                SqlValueRef::Real(value) => value.to_string(),
+            };
+            Ok(folded)
+        };
+        conn.create_scalar_function(
+            "PROXY_CASEFOLD",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            fold,
+        )?;
+        // Typedstream blobs carry framing bytes around the message string, and
+        // Unicode lowercase is context sensitive (a letter before a capital
+        // sigma changes the fold). Decode the body first, then fold exactly the
+        // text that message_matches confirms.
+        conn.create_scalar_function(
+            "PROXY_ATTRIBUTED_CASEFOLD",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let folded = match ctx.get_raw(0) {
+                    SqlValueRef::Blob(bytes) | SqlValueRef::Text(bytes) => {
+                        extract_attributed_body(bytes)
+                            .map(|text| text.to_lowercase())
+                            .unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                Ok(folded)
+            },
+        )?;
+        Ok(conn)
     }
 
     fn load_contacts(&self) -> Result<ContactMap, MessagesError> {
@@ -657,6 +721,14 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
     };
     let found = rows.flatten().any(|col| col.eq_ignore_ascii_case(column));
     found
+}
+
+fn message_matches(message: &MessageRecord, needle: &str) -> bool {
+    message.text.to_lowercase().contains(needle)
+        || message
+            .subject
+            .as_deref()
+            .is_some_and(|subject| subject.to_lowercase().contains(needle))
 }
 
 fn validate_range(query: &MessageQuery) -> Result<(), MessagesError> {
