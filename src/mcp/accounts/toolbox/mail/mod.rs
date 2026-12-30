@@ -100,10 +100,16 @@ pub fn tools() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Provider message ID or thread ID." },
+                    "message_id": { "type": "string", "description": "Alias for id (provider message ID)." },
+                    "thread_id": { "type": "string", "description": "Alias for id (thread ID)." },
                     "provider": { "type": "string", "enum": provider_enum },
                     "account": { "type": "string", "description": "Optional account selector." }
                 },
-                "required": ["id"]
+                "anyOf": [
+                    { "required": ["id"] },
+                    { "required": ["message_id"] },
+                    { "required": ["thread_id"] }
+                ]
             }),
             output_schema: None,
         },
@@ -749,16 +755,18 @@ pub async fn handle_get_message_with_host(
     let local_email = resolve_proxy_ing_account(&pool);
     let Some(id) = args
         .get("id")
+        .or_else(|| args.get("message_id"))
         .or_else(|| args.get("thread_id"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_owned)
     else {
         return ToolCallResult::error("Missing required 'id' parameter".to_string());
     };
 
     if matches_proxy_ing_filter(&args, &local_email) {
-        if let Some(payload) = get_proxy_ing_message_payload(&pool, id, &local_email) {
+        if let Some(payload) = get_proxy_ing_message_payload(&pool, &id, &local_email) {
             return ToolCallResult::structured(payload);
         }
     }
@@ -767,7 +775,11 @@ pub async fn handle_get_message_with_host(
         return ToolCallResult::error(format!("Message '{id}' not found in {local_email} mailbox"));
     }
 
-    match crate::bridge::call_swift_async("mail.get_message", &args).await {
+    let mut bridge_args = args.clone();
+    if let Some(obj) = bridge_args.as_object_mut() {
+        obj.entry("id").or_insert_with(|| json!(id));
+    }
+    match crate::bridge::call_swift_async("mail.get_message", &bridge_args).await {
         Ok(value) => ToolCallResult::structured(value),
         Err(err) => ToolCallResult::error(err.to_string()),
     }
