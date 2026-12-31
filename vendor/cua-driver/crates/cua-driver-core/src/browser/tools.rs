@@ -827,11 +827,13 @@ impl BrowserPrepareTool {
                 browser_consent_required or browser_requires_setup; then call \
                 get_browser_state again and act with browser_click, browser_type or \
                 browser_pointer. It attaches, or refuses with nothing changed and says why. \
-                One task reuses one browser: calling browser_prepare again for the same \
-                session returns that task's live driver-owned isolated browser \
-                (action reused_isolated_browser) instead of launching another, and at most \
-                2 fresh isolated launches are allowed per task - a further attempt refuses \
-                with browser_launch_cap_reached and names the reuse recovery. \
+                One task reuses one browser only for the same profile mode and name: \
+                calling browser_prepare again for the same session with that profile \
+                returns the task's live driver-owned isolated browser \
+                (action reused_isolated_browser) instead of launching another; a different \
+                profile mode or name launches a new browser. At most 2 fresh isolated \
+                launches are allowed per task - a further attempt refuses with \
+                browser_launch_cap_reached and reports the confirmed live browser count. \
                 Explicitly prepare an owned DevTools endpoint for a browser. \
                 pid is required for an existing process or existing-profile attachment, \
                 and optional only for allow_launch=true with an isolated profile. Existing \
