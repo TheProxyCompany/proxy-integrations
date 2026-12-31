@@ -163,22 +163,15 @@ pub fn is_builtin_integration_slug(slug: &str) -> bool {
     BUILTIN_INTEGRATION_SLUGS.contains(&slug)
 }
 
-/// Built-ins a loadout cannot drop: every seat gets proxy-mcp without a
-/// loadout row. Party seats get party-mcp; native direct roots use its skill
-/// surface. Unequip is refused for both.
-/// Every other built-in stays an ordinary equippable row.
-pub(crate) const ALWAYS_ON_INTEGRATION_SLUGS: [&str; 2] = [PROXY_MCP_SLUG, PARTY_MCP_SLUG];
-
 pub(crate) fn is_always_on_integration_slug(slug: &str) -> bool {
-    ALWAYS_ON_INTEGRATION_SLUGS.contains(&slug)
+    slug == PARTY_MCP_SLUG
 }
 
 /// MCPs every new loadout starts with, and every registry sync keeps on a cdn
 /// loadout unless the user took one off.
-pub const DEFAULT_EQUIPPED_INTEGRATION_SLUGS: [&str; 8] = [
+pub const DEFAULT_EQUIPPED_INTEGRATION_SLUGS: [&str; 7] = [
     "ai.exa/exa",
     PARTY_MCP_SLUG,
-    PROXY_MCP_SLUG,
     PROXY_FEEDBACK_SLUG,
     ADVISOR_MCP_SLUG,
     IMAGES_MCP_SLUG,
