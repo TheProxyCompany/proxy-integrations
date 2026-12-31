@@ -77,6 +77,7 @@ pub struct BrowserEngine {
     pub(crate) platform: Arc<dyn BrowserPlatform>,
     pub(crate) store: BrowserStore,
     pub(crate) pool: CdpPool,
+    pub(crate) prepare_gates: super::keyed_gates::KeyedGates<(String, String)>,
     pub(crate) managed_browsers: ManagedBrowsers,
     /// Fresh isolated browser launches used per task `(session, transport
     /// owner)`. Capped at [`super::prepare::MAX_FRESH_ISOLATED_LAUNCHES_PER_TASK`]
@@ -691,6 +692,7 @@ impl BrowserEngine {
             platform,
             store: BrowserStore::new(),
             pool: CdpPool::new(),
+            prepare_gates: Default::default(),
             managed_browsers: Default::default(),
             isolated_launches: Default::default(),
             existing_profile_grants: ExistingProfileGrants::new(),

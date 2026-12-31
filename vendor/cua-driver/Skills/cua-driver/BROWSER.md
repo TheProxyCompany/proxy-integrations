@@ -159,8 +159,9 @@ or terminates an existing personal profile. The result returns a
 `prepared_pid`; list that process's windows and bind the new `(pid,
 window_id)`.
 
-One task reuses one browser. Calling `browser_prepare` again for the same
-session while its driver-owned isolated browser is still alive returns
+Within a task, concurrent isolated launches are serialized. Calling
+`browser_prepare` with the same profile mode and name while the task’s
+driver-owned browser is still alive returns
 `action: "reused_isolated_browser"` with the same `prepared_pid` and launches
 nothing new. Fresh isolated launches are capped at 2 per task; a further
 attempt refuses with `browser_launch_cap_reached`, whose detail names the

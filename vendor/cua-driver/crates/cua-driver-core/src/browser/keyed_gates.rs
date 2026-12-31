@@ -27,6 +27,14 @@ impl<K: Eq + Hash> KeyedGates<K> {
         Self::default()
     }
 
+    /// Never split a holder or queued waiter from a later caller for the same key.
+    pub fn prune_idle(&self, remove: impl Fn(&K) -> bool) {
+        self.gates
+            .lock()
+            .unwrap()
+            .retain(|key, gate| Arc::strong_count(gate) > 1 || !remove(key));
+    }
+
     /// Wait for exclusive ownership of `key`. The gate is held until the
     /// returned guard drops.
     pub async fn lock(&self, key: K) -> OwnedMutexGuard<()> {

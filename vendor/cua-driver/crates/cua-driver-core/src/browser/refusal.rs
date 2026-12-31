@@ -64,10 +64,8 @@ pub enum BrowserRefusalCode {
     /// The live top-level document left the origin set approved in the
     /// capability manifest. Further browser input is paused.
     BrowserOriginOutsideScope,
-    /// This task already launched the maximum number of fresh isolated
-    /// browser processes (2 per task) and none is still running. Reuse an
-    /// existing bound browser or attach the user's running browser instead
-    /// of relaunching.
+    /// The fresh launch budget is exhausted and no live managed browser
+    /// matched this profile. A different profile may still be running.
     BrowserLaunchCapReached,
     /// The request cannot be completed without bringing the browser in
     /// front of the user's work, and the caller did not pass
