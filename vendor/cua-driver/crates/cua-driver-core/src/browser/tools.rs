@@ -377,6 +377,77 @@ fn semantic_ref_value(listed: &super::engine::SemanticListedRef) -> Value {
     })
 }
 
+/// Compact, high-signal page digest returned with every semantic snapshot:
+/// title, URL, the primary interactive controls (with their snapshot refs),
+/// and a bounded content summary. One read orients an agent on the page.
+fn semantic_digest_value(outcome: &super::engine::SemanticSnapshotOutcome) -> Value {
+    json!({
+        "title": &outcome.title,
+        "url": &outcome.url,
+        "controls": outcome
+            .digest_controls
+            .iter()
+            .map(|control| {
+                json!({
+                    "ref": &control.external,
+                    "role": &control.role,
+                    "name": control.name,
+                    "value": control.value,
+                    "actions": control.actions,
+                })
+            })
+            .collect::<Vec<_>>(),
+        "content_summary": &outcome.digest_content_summary,
+    })
+}
+
+/// Digest for the DOM-ref compatibility snapshot: the same title/URL/primary
+/// control shape; its content summary is the de-duplicated control labels.
+fn dom_refs_digest_value(outcome: &super::engine::SnapshotOutcome) -> Value {
+    let max_chars = super::semantic::MAX_DIGEST_CONTENT_CHARS;
+    let mut seen = std::collections::HashSet::new();
+    let mut parts: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for (_, entry) in &outcome.refs {
+        let Some(label) = entry.label.as_deref() else {
+            continue;
+        };
+        let text = label.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.chars().count() < 2 || !seen.insert(text.to_ascii_lowercase()) {
+            continue;
+        }
+        let piece = super::semantic::truncate_digest_text(&text, 160);
+        let separator = if parts.is_empty() { 0 } else { 3 }; // " | "
+        let piece_len = piece.chars().count();
+        if used + separator + piece_len > max_chars {
+            break;
+        }
+        used += separator + piece_len;
+        parts.push(piece);
+    }
+    let controls: Vec<Value> = outcome
+        .refs
+        .iter()
+        .filter(|(_, entry)| entry.label.is_some())
+        .take(super::semantic::MAX_DIGEST_CONTROLS)
+        .map(|(ext, entry)| {
+            json!({
+                "ref": ext,
+                "role": entry.node_name,
+                "name": entry.label,
+                "value": Value::Null,
+                "actions": entry.actions.iter().map(|action| action.as_str()).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({
+        "title": &outcome.title,
+        "url": &outcome.url,
+        "controls": controls,
+        "content_summary": parts.join(" | "),
+    })
+}
+
 fn with_tab_screenshot(mut result: ToolResult, screenshot: BrowserTabScreenshot) -> ToolResult {
     if let Some(structured) = result.structured_content.as_mut() {
         structured["screenshot"] = json!({
@@ -422,7 +493,11 @@ impl GetBrowserStateTool {
                 semantic_v2 joins accessibility, DOM, layout, and viewport state; \
                 ranks visible content before retained/offscreen state; and returns a \
                 semantic outline, typed action refs, content refs, scoped reads, and \
-                opaque continuation. Never performs setup: a browser that is not \
+                opaque continuation. Every snapshot also carries a compact structured \
+                digest object (title, url, primary interactive controls with refs, and a \
+                bounded content summary); read digest first, because one snapshot read \
+                should orient you on a page instead of a chain of narrow query reads. \
+                Never performs setup: a browser that is not \
                 attached yet refuses with browser_consent_required or \
                 browser_requires_setup, and detail.next_call names the browser_prepare call \
                 that attaches it. Use this route for any web page in Chrome, Edge or Brave; \
@@ -569,12 +644,15 @@ impl Tool for GetBrowserStateTool {
                             .iter()
                             .map(semantic_ref_value)
                             .collect::<Vec<_>>();
+                        let digest = semantic_digest_value(&outcome);
                         ToolResult::text(format!(
-                            "semantic snapshot p{} of {}: {} action ref(s), {} content ref(s)",
+                            "semantic snapshot p{} of {}: {} action ref(s), {} content ref(s), digest {} control(s) / {} content chars",
                             outcome.snapshot_id,
                             outcome.url,
                             refs.len(),
-                            content_refs.len()
+                            content_refs.len(),
+                            outcome.digest_controls.len(),
+                            outcome.digest_content_summary.chars().count()
                         ))
                         .with_structured(json!({
                             "status": "ok",
@@ -606,6 +684,7 @@ impl Tool for GetBrowserStateTool {
                                 "url": outcome.url,
                                 "title": outcome.title,
                             },
+                            "digest": digest,
                             "outline": outcome.outline,
                             "refs": refs,
                             "content_refs": content_refs,
@@ -647,11 +726,13 @@ impl Tool for GetBrowserStateTool {
                             })
                         })
                         .collect();
+                    let digest = dom_refs_digest_value(&outcome);
                     ToolResult::text(format!(
-                        "snapshot p{} of {}: {} interactive element(s)",
+                        "snapshot p{} of {}: {} interactive element(s), digest {} control(s)",
                         outcome.snapshot_id,
                         outcome.url,
-                        ref_list.len()
+                        ref_list.len(),
+                        digest["controls"].as_array().map_or(0, Vec::len),
                     ))
                     .with_structured(json!({
                         "status": "ok",
@@ -660,6 +741,7 @@ impl Tool for GetBrowserStateTool {
                         "tab_id": tab_id,
                         "snapshot_id": format!("p{}", outcome.snapshot_id),
                         "url": outcome.url,
+                        "digest": digest,
                         "refs": ref_list,
                         "truncated": outcome.truncated,
                         "oopif": {
@@ -764,6 +846,11 @@ impl BrowserPrepareTool {
                 browser_consent_required or browser_requires_setup; then call \
                 get_browser_state again and act with browser_click, browser_type or \
                 browser_pointer. It attaches, or refuses with nothing changed and says why. \
+                One task reuses one browser: calling browser_prepare again for the same \
+                session returns that task's live driver-owned isolated browser \
+                (action reused_isolated_browser) instead of launching another, and at most \
+                2 fresh isolated launches are allowed per task - a further attempt refuses \
+                with browser_launch_cap_reached and names the reuse recovery. \
                 Explicitly prepare an owned DevTools endpoint for a browser. \
                 pid is required for an existing process or existing-profile attachment, \
                 and optional only for allow_launch=true with an isolated profile. Existing \
@@ -920,10 +1007,19 @@ impl Tool for BrowserPrepareTool {
             Ok(outcome) => {
                 let prepared = outcome.endpoint.is_some();
                 let lifecycle = profile_mode
-                    .filter(|_| outcome.action == PrepareAction::LaunchedIsolatedBrowser)
+                    .filter(|_| {
+                        matches!(
+                            outcome.action,
+                            PrepareAction::LaunchedIsolatedBrowser
+                                | PrepareAction::ReusedIsolatedBrowser
+                        )
+                    })
                     .and_then(|mode| isolated_session_lifecycle(&session, &owner_transport, mode));
+                let (launches_used, launch_cap) = self
+                    .engine
+                    .isolated_launch_budget(&session, Some(&owner_transport));
                 let text = format!(
-                    "browser_prepare: {} - {}",
+                    "browser_prepare: {} - {} (fresh isolated launches used {launches_used}/{launch_cap})",
                     if prepared {
                         "endpoint available"
                     } else {
@@ -941,6 +1037,11 @@ impl Tool for BrowserPrepareTool {
                     "prepared_pid": outcome.prepared_pid,
                     "side_effects": outcome.side_effects,
                     "attachment": outcome.attachment,
+                    "launch_budget": {
+                        "fresh_launch_cap": launch_cap,
+                        "fresh_launches_used": launches_used,
+                        "fresh_launches_remaining": launch_cap.saturating_sub(launches_used),
+                    },
                 });
                 if let Some(lifecycle) = lifecycle {
                     structured["lifecycle"] = lifecycle;

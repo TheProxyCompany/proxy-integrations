@@ -190,6 +190,7 @@ pub enum ToolRefusalCode {
     BrowserInputIncomplete,
     BrowserActionUnavailable,
     BrowserOriginOutsideScope,
+    BrowserLaunchCapReached,
     Other,
 }
 
@@ -213,6 +214,7 @@ impl ToolRefusalCode {
             Self::BrowserInputIncomplete => "browser_input_incomplete",
             Self::BrowserActionUnavailable => "browser_action_unavailable",
             Self::BrowserOriginOutsideScope => "browser_origin_outside_scope",
+            Self::BrowserLaunchCapReached => "browser_launch_cap_reached",
             Self::Other => "other",
         }
     }
@@ -239,6 +241,7 @@ impl ToolRefusalCode {
             Some("browser_input_incomplete") => Self::BrowserInputIncomplete,
             Some("browser_action_unavailable") => Self::BrowserActionUnavailable,
             Some("browser_origin_outside_scope") => Self::BrowserOriginOutsideScope,
+            Some("browser_launch_cap_reached") => Self::BrowserLaunchCapReached,
             Some(_) | None => Self::Other,
         }
     }
@@ -264,6 +267,7 @@ impl From<crate::browser::refusal::BrowserRefusalCode> for ToolRefusalCode {
             BrowserRefusalCode::BrowserInputIncomplete => Self::BrowserInputIncomplete,
             BrowserRefusalCode::BrowserActionUnavailable => Self::BrowserActionUnavailable,
             BrowserRefusalCode::BrowserOriginOutsideScope => Self::BrowserOriginOutsideScope,
+            BrowserRefusalCode::BrowserLaunchCapReached => Self::BrowserLaunchCapReached,
             // Not a browser-specific code: the shared background refusal is
             // classified through `ToolErrorClass::BackgroundUnavailable`.
             BrowserRefusalCode::BackgroundUnavailable => Self::Other,

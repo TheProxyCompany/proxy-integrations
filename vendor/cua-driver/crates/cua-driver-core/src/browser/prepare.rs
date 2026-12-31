@@ -27,6 +27,11 @@ use super::BrowserEngine;
 const PROFILE_MARKER: &str = ".cua-driver-owned-profile.json";
 const PROFILE_SCHEMA: &str = "cua-driver-browser-profile-v1";
 
+/// Hard cap on fresh driver-owned isolated browser launches per task
+/// (browser capability session). One task reuses one live browser; a
+/// relaunch loop is refused with `browser_launch_cap_reached` instead.
+pub const MAX_FRESH_ISOLATED_LAUNCHES_PER_TASK: usize = 2;
+
 fn validate_profile(profile: &PrepareProfile) -> Result<(), BrowserRefusal> {
     match profile.mode {
         PrepareProfileMode::IsolatedNew => {
@@ -304,6 +309,13 @@ pub(crate) struct ManagedBrowser {
     delete_profile: bool,
     marker: ProfileMarker,
     owner_sessions: Vec<String>,
+    /// The attested loopback endpoint the launch produced, returned again
+    /// verbatim when the same task reuses this live browser.
+    endpoint: OwnedEndpoint,
+    /// The profile request that launched this browser, so an
+    /// `isolated_named` request for a different name is not silently
+    /// treated as the same browser.
+    profile_request: PrepareProfile,
 }
 
 impl Drop for ManagedBrowser {
@@ -789,6 +801,29 @@ fn spawned_runtime_pid(ownership: &EndpointOwnershipProof) -> i64 {
     ownership.listener_pid.unwrap_or(ownership.owner_pid)
 }
 
+/// One reserved fresh isolated-launch slot for the task. Dropping it without
+/// committing (any failed launch path) releases the slot so only successful
+/// launches count against the per-task cap.
+struct IsolatedLaunchReservation<'a> {
+    engine: &'a BrowserEngine,
+    key: (String, String),
+    committed: bool,
+}
+
+impl IsolatedLaunchReservation<'_> {
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for IsolatedLaunchReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.engine.release_isolated_launch(&self.key);
+        }
+    }
+}
+
 impl BrowserEngine {
     pub(crate) fn is_driver_owned_pid_for_session(&self, session: &str, pid: i64) -> bool {
         self.managed_browsers.lock().unwrap().iter().any(|browser| {
@@ -802,6 +837,158 @@ impl BrowserEngine {
             .lock()
             .unwrap()
             .retain(|browser| !browser.owner_sessions.iter().any(|owner| owner == session));
+        // A new task starts with a fresh isolated-launch budget. Drop both
+        // the public session key and the transport owner key it ended under.
+        self.isolated_launches
+            .lock()
+            .unwrap()
+            .retain(|(session_key, owner_key), _| session_key != session && owner_key != session);
+    }
+
+    /// The launch-budget identity for one task: the capability session and
+    /// the transport lifecycle owner that admitted it.
+    fn launch_task_key(session: &str, transport_session: Option<&str>) -> (String, String) {
+        let owner = transport_session
+            .filter(|owner| !owner.is_empty())
+            .unwrap_or(session);
+        (session.to_owned(), owner.to_owned())
+    }
+
+    /// Fresh isolated launches this task has used so far, and the hard cap.
+    pub(crate) fn isolated_launch_budget(
+        &self,
+        session: &str,
+        transport_session: Option<&str>,
+    ) -> (usize, usize) {
+        let key = Self::launch_task_key(session, transport_session);
+        let used = self
+            .isolated_launches
+            .lock()
+            .unwrap()
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        (used, MAX_FRESH_ISOLATED_LAUNCHES_PER_TASK)
+    }
+
+    fn reserve_isolated_launch(
+        &self,
+        key: (String, String),
+    ) -> Result<IsolatedLaunchReservation<'_>, BrowserRefusal> {
+        let mut launches = self.isolated_launches.lock().unwrap();
+        let used = launches.get(&key).copied().unwrap_or(0);
+        if used >= MAX_FRESH_ISOLATED_LAUNCHES_PER_TASK {
+            return Err(refusal(
+                BrowserRefusalCode::BrowserLaunchCapReached,
+                format!(
+                    "this task has already launched {MAX_FRESH_ISOLATED_LAUNCHES_PER_TASK} fresh isolated browsers (cap {MAX_FRESH_ISOLATED_LAUNCHES_PER_TASK}) and none is still running; reuse an existing browser instead of relaunching"
+                ),
+            )
+            .with_detail(serde_json::json!({
+                "cap": MAX_FRESH_ISOLATED_LAUNCHES_PER_TASK,
+                "fresh_launches_used": used,
+                "fresh_launches_remaining": 0,
+                "recovery": "reuse_existing_browser",
+                "next_tools": ["get_browser_state", "list_windows", "browser_navigate"],
+                "recovery_hint": "Do not call browser_prepare with allow_launch again in this task. Reuse the bound target_id and tab_id with get_browser_state, or bind a running browser window with get_browser_state(pid, window_id, session) and navigate it with browser_navigate.",
+            })));
+        }
+        launches.insert(key.clone(), used + 1);
+        Ok(IsolatedLaunchReservation {
+            engine: self,
+            key,
+            committed: false,
+        })
+    }
+
+    fn release_isolated_launch(&self, key: &(String, String)) {
+        let mut launches = self.isolated_launches.lock().unwrap();
+        if let Some(remaining) = launches.get_mut(key) {
+            *remaining = remaining.saturating_sub(1);
+            if *remaining == 0 {
+                launches.remove(key);
+            }
+        }
+    }
+
+    fn reused_isolated_outcome(endpoint: OwnedEndpoint, pid: i64) -> PrepareOutcome {
+        PrepareOutcome {
+            action: PrepareAction::ReusedIsolatedBrowser,
+            endpoint: Some(endpoint),
+            message: format!(
+                "Reused this task's live driver-owned isolated browser (pid {pid}); no new browser process was launched. Keep using the existing target_id and tab_id, or bind this browser with get_browser_state(pid, window_id)."
+            ),
+            prepared_pid: Some(pid),
+            side_effects: PrepareSideEffects::default(),
+            attachment: None,
+        }
+    }
+
+    /// Reuse the task's live driver-owned isolated browser instead of
+    /// spawning another Chromium. Returns `None` when this task owns no live
+    /// managed browser that matches the requested profile.
+    async fn reuse_managed_browser(
+        &self,
+        request: &PrepareRequest,
+        profile_request: &PrepareProfile,
+    ) -> Option<PrepareOutcome> {
+        // A session that is ending (or already ended) must not hand back its
+        // dying browser: cleanup is about to reap it.
+        if crate::session::is_session_ending(&request.session)
+            || request
+                .transport_session
+                .as_deref()
+                .is_some_and(|owner| !owner.is_empty() && crate::session::is_session_ending(owner))
+        {
+            return None;
+        }
+        let transport = request
+            .transport_session
+            .as_deref()
+            .filter(|owner| !owner.is_empty());
+        let mut candidates: Vec<(OwnedEndpoint, i64, bool)> = Vec::new();
+        {
+            let mut managed = self.managed_browsers.lock().unwrap();
+            managed.retain_mut(|browser| {
+                let root_owns_pid = browser.owned_pid == i64::from(browser.child.id());
+                let alive = match browser.child.try_wait() {
+                    Ok(None) => true,
+                    // A launcher handoff promotes a descendant to the browser
+                    // while the spawned root exits; the attested runtime pid
+                    // stays the browser until the platform can no longer
+                    // fingerprint it (checked below).
+                    Ok(Some(_)) if !root_owns_pid => true,
+                    _ => false,
+                };
+                if !alive {
+                    return false;
+                }
+                let owns_session = browser
+                    .owner_sessions
+                    .iter()
+                    .any(|owner| owner == &request.session);
+                let owns_transport = transport.is_none_or(|owner| {
+                    browser.owner_sessions.iter().any(|candidate| candidate == owner)
+                });
+                if !owns_session || !owns_transport {
+                    return true;
+                }
+                if profile_request.mode == PrepareProfileMode::IsolatedNamed
+                    && !(browser.profile_request.mode == PrepareProfileMode::IsolatedNamed
+                        && browser.profile_request.name == profile_request.name)
+                {
+                    return true;
+                }
+                candidates.push((browser.endpoint.clone(), browser.owned_pid, root_owns_pid));
+                true
+            });
+        }
+        for (endpoint, pid, root_owns_pid) in candidates {
+            if root_owns_pid || self.platform.process_fingerprint(pid).await.is_ok() {
+                return Some(Self::reused_isolated_outcome(endpoint, pid));
+            }
+        }
+        None
     }
 
     pub(crate) async fn prepare_browser(
@@ -849,6 +1036,15 @@ impl BrowserEngine {
             )
         })?;
         validate_profile(profile_request)?;
+        // One live browser session per task: when this task already owns a
+        // live driver-owned isolated browser, prepare returns that same
+        // browser instead of spawning another Chromium instance.
+        if let Some(outcome) = self.reuse_managed_browser(&request, profile_request).await {
+            return Ok(outcome);
+        }
+        let launch_key =
+            Self::launch_task_key(&request.session, request.transport_session.as_deref());
+        let reservation = self.reserve_isolated_launch(launch_key)?;
         let executable = if let Some(pid) = request.pid {
             let classification = self.platform.classify_browser(pid).await?;
             if !classification.supports_cdp
@@ -914,7 +1110,10 @@ impl BrowserEngine {
             delete_profile: prepared_profile.delete_on_cleanup,
             marker: prepared_profile.marker,
             owner_sessions,
+            endpoint: endpoint.clone(),
+            profile_request: profile_request.clone(),
         });
+        reservation.commit();
         Ok(PrepareOutcome {
             action: PrepareAction::LaunchedIsolatedBrowser,
             endpoint: Some(endpoint),

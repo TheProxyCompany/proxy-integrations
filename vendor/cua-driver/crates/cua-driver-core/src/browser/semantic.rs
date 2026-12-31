@@ -27,6 +27,109 @@ pub(crate) const DEFAULT_SEMANTIC_NODE_BUDGET: usize = 300;
 const NEAR_VIEWPORT_MARGIN: f64 = 1_000.0;
 const MAX_SEMANTIC_TEXT_CHARS: usize = 1_000;
 
+/// Bounded, high-signal page digest: primary interactive controls returned
+/// with one snapshot, independent of the 300-node outline budget.
+pub(crate) const MAX_DIGEST_CONTROLS: usize = 16;
+/// Maximum characters of the one-read page content summary.
+pub(crate) const MAX_DIGEST_CONTENT_CHARS: usize = 1_200;
+/// Per-control name/value character bound inside the digest.
+pub(crate) const MAX_DIGEST_CONTROL_TEXT_CHARS: usize = 96;
+
+/// One primary interactive control in the page digest, pointing at the same
+/// snapshot ref namespace as `refs`.
+#[derive(Debug, Clone)]
+pub(crate) struct DigestControl {
+    pub(crate) external: String,
+    pub(crate) role: String,
+    pub(crate) name: Option<String>,
+    pub(crate) value: Option<String>,
+    pub(crate) actions: Vec<&'static str>,
+}
+
+pub(crate) fn truncate_digest_text(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn digest_text_role(role: &str) -> bool {
+    matches!(
+        role,
+        "heading"
+            | "statictext"
+            | "paragraph"
+            | "listitem"
+            | "link"
+            | "button"
+            | "option"
+            | "textbox"
+            | "combobox"
+            | "menuitem"
+            | "tab"
+    )
+}
+
+/// A compact summary of the page's visible text, independent of the
+/// viewport-ranked page budget. Visible text nodes come first in document
+/// order; duplicates are skipped so repeated chrome does not crowd out
+/// content. Bounded to `max_chars` so one read stays cheap instead of
+/// forcing a chain of narrow follow-up reads.
+pub(crate) fn summarize_content(nodes: &[SemanticNode], max_chars: usize) -> String {
+    let mut indices: Vec<usize> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| {
+            matches!(
+                node.visibility,
+                BrowserVisibility::InViewport
+                    | BrowserVisibility::NearViewport
+                    | BrowserVisibility::Offscreen
+            ) && digest_text_role(&node.role)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    indices.sort_by_key(|idx| (nodes[*idx].document_order, *idx));
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut parts: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for idx in indices {
+        let node = &nodes[idx];
+        let candidate = match node.role.as_str() {
+            "textbox" | "combobox" => node.value.as_deref().or(node.name.as_deref()),
+            _ => node.name.as_deref(),
+        };
+        let Some(text) = candidate else { continue };
+        let text = collapse_whitespace(text);
+        if text.chars().count() < 2 {
+            continue;
+        }
+        if !seen.insert(text.to_ascii_lowercase()) {
+            continue;
+        }
+        let piece = truncate_digest_text(&text, 160);
+        let separator = if parts.is_empty() { 0 } else { 3 }; // " | "
+        let piece_len = piece.chars().count();
+        if used + separator + piece_len > max_chars {
+            let remaining = max_chars.saturating_sub(used + separator);
+            if remaining >= 12 {
+                parts.push(truncate_digest_text(&text, remaining));
+            }
+            break;
+        }
+        used += separator + piece_len;
+        parts.push(piece);
+    }
+    parts.join(" | ")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Rect {
     x: f64,
