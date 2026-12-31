@@ -36,7 +36,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
         tool(
             "messages_get_recent",
             "Read Recent Messages",
-            "Read recent macOS Messages newest-first. Filter by stable chat GUID/identifier, phone number, or email. Automatically populates sender_name, inline reply context (reply_to_guid, reply_to), @mentions from attributedBody (mentions), aggregated tapbacks on target messages (reactions), tapback events (reaction), and attachment metadata.",
+            "Read recent macOS Messages newest-first. Filter by stable chat GUID/identifier, phone number, or email. Automatically populates is_group, sender_name, inline reply context (reply_to_guid, reply_to including reply_to.is_from_me and reply_to.sender_name), @mentions from attributedBody (mentions), aggregated tapbacks on target messages (reactions), tapback events (reaction), and attachment metadata. In group chats, verify whether a reply targets the owner (reply_to.is_from_me == true) or another participant before acting, and abstain when attribution is ambiguous.",
             message_query_schema(false),
             read_only_annotations(),
         ),
@@ -85,7 +85,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
         tool(
             "messages_send",
             "Send Message",
-            "Send text, one local image or video, or both through Messages.app on this Mac. recipient is a phone number, an email address, or a chat from messages_list_chats by its row_id, identifier or guid; group chats are found in the Messages database first, so any spelling of the chat id works. Nonempty text or a valid attachment_path is required. Messages.app is asked over osascript with a 20 second limit, then the Messages database is read until the outgoing row appears in that chat: success is true and delivery_status is confirmed only when it does. status is sent, not_sent, partial_failure (one requested part confirmed while the other failed or remained unknown), unconfirmed or unknown; text_status and attachment_status are sent, not_requested, not_sent or unknown. retry_safe is always false: an unknown or unconfirmed outcome may still have been delivered, so read the chat before sending again. Sending needs the Automation grant for Messages (Send Messages in Proxy Settings).",
+            "Send or propose a message to a phone number, email address or existing chat. Include text, one local photo or video, or both. By default this stages a pending Move (status: \"pending\", sent: false, move_id); do not resubmit it. When Agent Send Text is enabled on this Mac, local sends deliver immediately and return sent: true with the delivery receipt.",
             json!({
                 "type":"object",
                 "properties":{
@@ -149,7 +149,7 @@ fn message_query_schema(search: bool) -> serde_json::Value {
         ),
         (
             "since".to_string(),
-            json!({"type":"string","description":"Inclusive RFC3339 timestamp. Defaults to 24 hours ago for recent reads and 30 days ago for search."}),
+            json!({"type":"string","description":"Inclusive RFC3339 timestamp. Defaults to 24 hours ago for recent reads and 30 days ago for attachment listing. Search covers all history unless since is set."}),
         ),
         (
             "until".to_string(),

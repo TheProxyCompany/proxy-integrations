@@ -4,25 +4,33 @@ use std::time::Duration;
 
 use base64::Engine;
 use chrono::{DateTime, TimeZone, Utc};
-use rusqlite::types::Value as SqlValue;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::{Value as SqlValue, ValueRef as SqlValueRef};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub(crate) mod open_gate;
+pub use open_gate::OpenGate;
 mod queries;
-use queries::{attachment_by_id, participants_by_chat, query_messages};
+use queries::{attachment_by_id, participants_by_chat, query_messages, search_candidates};
+mod attachment;
 mod send;
-pub use send::{SendReceipt, SendRequest, SentAttachment};
+pub use send::{ReviewedMessage, SendReceipt, SendRequest, SentAttachment};
 
 const APPLE_EPOCH_UNIX_SECONDS: i64 = 978_307_200;
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
-const SEARCH_SCAN_LIMIT: usize = 5_000;
+const SEARCH_CANDIDATE_PAGE: usize = 500;
 const MAX_INLINE_ATTACHMENT_BYTES: usize = 5_000_000;
 const MENTION_KEY: &[u8] = b"__kIMMentionConfirmedMention";
 
 #[derive(Debug, Error)]
 pub enum MessagesError {
+    #[error("The Messages or Contacts store did not respond within 3 seconds. A macOS permissions service (tccd) or a pending system prompt may be delaying access. Try again shortly.")]
+    StoreTimedOut,
+    #[error("Could not start the Messages access worker: {0}")]
+    Worker(std::io::Error),
     #[error("Messages database not found at {0}")]
     DatabaseNotFound(PathBuf),
     #[error("HOME is not available")]
@@ -38,6 +46,7 @@ pub enum MessagesError {
 #[derive(Debug, Clone)]
 pub struct MessagesStore {
     path: PathBuf,
+    address_book_roots: Vec<PathBuf>,
     address_book_paths: Vec<PathBuf>,
     extra_contacts: HashMap<String, String>,
 }
@@ -63,6 +72,8 @@ pub struct ChatSummary {
     pub guid: String,
     pub identifier: Option<String>,
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub is_group: bool,
     pub service: Option<String>,
     pub participants: Vec<String>,
     pub participant_names: Vec<ParticipantInfo>,
@@ -93,6 +104,8 @@ pub struct ReplySummary {
     pub guid: String,
     pub sender: Option<String>,
     pub sender_name: Option<String>,
+    #[serde(default)]
+    pub is_from_me: bool,
     pub text: String,
 }
 
@@ -121,6 +134,8 @@ pub struct MessageRecord {
     pub chat_guid: String,
     pub chat_identifier: Option<String>,
     pub chat_display_name: Option<String>,
+    #[serde(default)]
+    pub is_group: bool,
     pub sender: Option<String>,
     pub sender_name: Option<String>,
     pub service: Option<String>,
@@ -205,20 +220,16 @@ impl ContactMap {
 impl MessagesStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let mut address_book_paths = Vec::new();
-        if let Some(parent) = path.parent() {
-            address_book_paths.extend(discover_address_book_paths(parent));
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            for candidate in discover_address_book_paths(Path::new(&home)) {
-                if !address_book_paths.contains(&candidate) {
-                    address_book_paths.push(candidate);
-                }
-            }
-        }
+        let address_book_roots = path
+            .parent()
+            .map(Path::to_owned)
+            .into_iter()
+            .chain(std::env::var_os("HOME").map(PathBuf::from))
+            .collect();
         Self {
             path,
-            address_book_paths,
+            address_book_roots,
+            address_book_paths: Vec::new(),
             extra_contacts: HashMap::new(),
         }
     }
@@ -228,12 +239,14 @@ impl MessagesStore {
         let home_path = PathBuf::from(home);
         Ok(Self {
             path: home_path.join("Library/Messages/chat.db"),
-            address_book_paths: discover_address_book_paths(&home_path),
+            address_book_roots: vec![home_path],
+            address_book_paths: Vec::new(),
             extra_contacts: HashMap::new(),
         })
     }
 
     pub fn with_address_book_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.address_book_roots.clear();
         self.address_book_paths = paths.into_iter().collect();
         self
     }
@@ -250,7 +263,7 @@ impl MessagesStore {
     }
 
     pub fn resolve_contact_name(&self, handle: &str) -> Option<String> {
-        self.load_contacts().resolve(handle)
+        self.load_contacts().ok()?.resolve(handle)
     }
 
     pub fn path(&self) -> &Path {
@@ -269,7 +282,12 @@ impl MessagesStore {
                     error: Some("Messages history has not been created on this Mac".to_string()),
                 });
             }
-            Err(MessagesError::Database(error)) => {
+            Err(MessagesError::Database(error))
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::CannotOpen | rusqlite::ErrorCode::PermissionDenied)
+                ) =>
+            {
                 return Ok(AccessReport {
                     path: self.path.clone(),
                     readable: false,
@@ -301,7 +319,7 @@ impl MessagesStore {
 
     pub fn chats(&self, limit: usize, offset: usize) -> Result<Vec<ChatSummary>, MessagesError> {
         let conn = self.open()?;
-        let contacts = self.load_contacts();
+        let contacts = self.load_contacts()?;
         let limit = bounded_limit(limit);
         let mut statement = conn.prepare(
             r#"SELECT c.ROWID,
@@ -323,6 +341,7 @@ impl MessagesStore {
                     guid: row.get(1)?,
                     identifier: row.get(2)?,
                     display_name: row.get(3)?,
+                    is_group: false,
                     service: row.get(4)?,
                     participants: Vec::new(),
                     participant_names: Vec::new(),
@@ -343,6 +362,7 @@ impl MessagesStore {
                     name: contacts.resolve(handle),
                 })
                 .collect();
+            chat.is_group = is_group_chat(&chat.guid, chat.participants.len());
             if chat.display_name.is_none() && chat.participant_names.len() == 1 {
                 chat.display_name = chat.participant_names[0].name.clone();
             }
@@ -353,41 +373,63 @@ impl MessagesStore {
     pub fn messages(&self, query: MessageQuery) -> Result<Vec<MessageRecord>, MessagesError> {
         validate_range(&query)?;
         let conn = self.open()?;
-        let contacts = self.load_contacts();
+        let contacts = self.load_contacts()?;
         query_messages(&conn, &query, &contacts)
     }
 
     pub fn search(
         &self,
         term: &str,
-        mut query: MessageQuery,
+        query: MessageQuery,
     ) -> Result<Vec<MessageRecord>, MessagesError> {
-        let needle = term.trim().to_lowercase();
-        if needle.is_empty() {
+        let trimmed = term.trim();
+        if trimmed.is_empty() {
             return Err(MessagesError::InvalidArgument(
                 "search term cannot be empty".to_string(),
             ));
         }
         validate_range(&query)?;
-        let requested_limit = bounded_limit(query.limit);
-        let requested_offset = query.offset;
-        query.limit = SEARCH_SCAN_LIMIT;
-        query.offset = 0;
+        let needle = trimmed.to_lowercase();
+        let limit = bounded_limit(query.limit);
         let conn = self.open()?;
-        let contacts = self.load_contacts();
-        let messages = query_messages(&conn, &query, &contacts)?;
-        Ok(messages
-            .into_iter()
-            .filter(|message| {
-                message.text.to_lowercase().contains(&needle)
-                    || message
-                        .subject
-                        .as_deref()
-                        .is_some_and(|subject| subject.to_lowercase().contains(&needle))
-            })
-            .skip(requested_offset)
-            .take(requested_limit)
-            .collect())
+        let contacts = self.load_contacts()?;
+        let mut matches = Vec::new();
+        let mut seen_guids = HashSet::new();
+        let mut skipped = 0usize;
+        let mut cursor = 0usize;
+        loop {
+            let (candidates, fetched) = search_candidates(
+                &conn,
+                &query,
+                &contacts,
+                trimmed,
+                SEARCH_CANDIDATE_PAGE,
+                cursor,
+            )?;
+            for message in candidates {
+                // A message joined to several chats comes back once per join.
+                // Dedupe across pages, since SQL LIMIT/OFFSET counts joined rows.
+                if !seen_guids.insert(message.guid.clone()) {
+                    continue;
+                }
+                if !message_matches(&message, &needle) {
+                    continue;
+                }
+                if skipped < query.offset {
+                    skipped += 1;
+                    continue;
+                }
+                matches.push(message);
+                if matches.len() >= limit {
+                    return Ok(matches);
+                }
+            }
+            if fetched < SEARCH_CANDIDATE_PAGE {
+                break;
+            }
+            cursor += fetched;
+        }
+        Ok(matches)
     }
 
     pub fn attachments(&self, query: MessageQuery) -> Result<Vec<Attachment>, MessagesError> {
@@ -414,7 +456,11 @@ impl MessagesStore {
         let max_bytes = inline_limit.unwrap_or(MAX_INLINE_ATTACHMENT_BYTES);
         let (base64, truncated) = match attachment.path.as_deref().filter(|_| attachment.exists) {
             Some(path) if attachment.size_bytes <= max_bytes as u64 => {
-                let bytes = std::fs::read(path)?;
+                use std::io::Read;
+                let path = path.to_owned();
+                let mut file = open_gate::STORE.run(move || std::fs::File::open(path))??;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
                 (
                     Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
                     false,
@@ -431,31 +477,88 @@ impl MessagesStore {
     }
 
     fn open(&self) -> Result<Connection, MessagesError> {
-        if !self.path.is_file() {
-            return Err(MessagesError::DatabaseNotFound(self.path.clone()));
-        }
-        // Read-only without `immutable=1`: Messages writes through WAL, and an
-        // immutable connection would silently miss live rows in that WAL.
-        let conn = Connection::open_with_flags(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
+        let path = self.path.clone();
+        let conn = open_gate::STORE.run(move || {
+            match std::fs::metadata(&path) {
+                Ok(info) if info.is_dir() => return Err(MessagesError::DatabaseNotFound(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(MessagesError::DatabaseNotFound(path))
+                }
+                // Let SQLite report access failures rather than mistaking them for missing history.
+                _ => {}
+            }
+            open_read_only(&path, Duration::from_secs(2)).map_err(Into::into)
+        })??;
+        // SQLite's built-in LOWER folds ASCII only. Search prefilters in SQL and
+        // confirms in Rust with Unicode lowercase, so the prefilter folds with
+        // the same rule to avoid dropping non-ASCII matches.
+        let fold = |ctx: &rusqlite::functions::Context<'_>| {
+            let folded = match ctx.get_raw(0) {
+                SqlValueRef::Null => String::new(),
+                SqlValueRef::Text(bytes) | SqlValueRef::Blob(bytes) => {
+                    String::from_utf8_lossy(bytes).to_lowercase()
+                }
+                SqlValueRef::Integer(value) => value.to_string(),
+                SqlValueRef::Real(value) => value.to_string(),
+            };
+            Ok(folded)
+        };
+        conn.create_scalar_function(
+            "PROXY_CASEFOLD",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            fold,
         )?;
-        conn.busy_timeout(Duration::from_secs(2))?;
-        conn.pragma_update(None, "query_only", true)?;
+        // Typedstream blobs carry framing bytes around the message string, and
+        // Unicode lowercase is context sensitive (a letter before a capital
+        // sigma changes the fold). Decode the body first, then fold exactly the
+        // text that message_matches confirms.
+        conn.create_scalar_function(
+            "PROXY_ATTRIBUTED_CASEFOLD",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let folded = match ctx.get_raw(0) {
+                    SqlValueRef::Blob(bytes) | SqlValueRef::Text(bytes) => {
+                        extract_attributed_body(bytes)
+                            .map(|text| text.to_lowercase())
+                            .unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                Ok(folded)
+            },
+        )?;
         Ok(conn)
     }
 
-    fn load_contacts(&self) -> ContactMap {
+    fn load_contacts(&self) -> Result<ContactMap, MessagesError> {
         let mut map = ContactMap::default();
-        for path in &self.address_book_paths {
-            load_address_book_db(path, &mut map);
+        if !self.address_book_roots.is_empty() || !self.address_book_paths.is_empty() {
+            let roots = self.address_book_roots.clone();
+            let mut paths = self.address_book_paths.clone();
+            let books = open_gate::CONTACTS.run(move || {
+                for root in roots {
+                    for path in discover_address_book_paths(&root) {
+                        if !paths.contains(&path) {
+                            paths.push(path);
+                        }
+                    }
+                }
+                paths
+                    .into_iter()
+                    .filter(|path| path.is_file())
+                    .filter_map(|path| open_read_only(&path, Duration::from_secs(1)).ok())
+                    .collect::<Vec<_>>()
+            })?;
+            for book in books {
+                load_address_book_db(&book, &mut map);
+            }
         }
         for (handle, name) in &self.extra_contacts {
             map.insert_override(handle, name);
         }
-        map
+        Ok(map)
     }
 }
 
@@ -489,21 +592,21 @@ fn discover_address_book_paths(base_dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn load_address_book_db(path: &Path, map: &mut ContactMap) {
-    if !path.is_file() {
-        return;
-    }
-    let Ok(conn) = Connection::open_with_flags(
+fn open_read_only(path: &Path, busy_timeout: Duration) -> rusqlite::Result<Connection> {
+    // Keep live WAL rows visible and open WAL/shared memory under the gate.
+    let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI,
-    ) else {
-        return;
-    };
-    let _ = conn.busy_timeout(Duration::from_secs(1));
-    let _ = conn.pragma_update(None, "query_only", true);
+    )?;
+    conn.busy_timeout(busy_timeout)?;
+    conn.pragma_update(None, "query_only", true)?;
+    conn.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))?;
+    Ok(conn)
+}
 
+fn load_address_book_db(conn: &Connection, map: &mut ContactMap) {
     if let Ok(mut stmt) = conn.prepare(
         r#"SELECT r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZATION, r.ZNICKNAME, p.ZFULLNUMBER
            FROM ZABCDRECORD r
@@ -620,6 +723,14 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
     found
 }
 
+fn message_matches(message: &MessageRecord, needle: &str) -> bool {
+    message.text.to_lowercase().contains(needle)
+        || message
+            .subject
+            .as_deref()
+            .is_some_and(|subject| subject.to_lowercase().contains(needle))
+}
+
 fn validate_range(query: &MessageQuery) -> Result<(), MessagesError> {
     if query
         .since
@@ -631,6 +742,10 @@ fn validate_range(query: &MessageQuery) -> Result<(), MessagesError> {
         ));
     }
     Ok(())
+}
+
+pub(super) fn is_group_chat(guid: &str, participant_count: usize) -> bool {
+    participant_count > 1 || guid.contains(";+;")
 }
 
 fn normalized(value: Option<&str>) -> Option<&str> {
