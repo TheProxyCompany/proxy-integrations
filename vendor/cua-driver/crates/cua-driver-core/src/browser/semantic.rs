@@ -27,8 +27,7 @@ pub(crate) const DEFAULT_SEMANTIC_NODE_BUDGET: usize = 300;
 const NEAR_VIEWPORT_MARGIN: f64 = 1_000.0;
 const MAX_SEMANTIC_TEXT_CHARS: usize = 1_000;
 
-/// Bounded, high-signal page digest: primary interactive controls returned
-/// with one snapshot, independent of the 300-node outline budget.
+/// Digest controls are drawn from the refs returned in this snapshot slice.
 pub(crate) const MAX_DIGEST_CONTROLS: usize = 16;
 /// Maximum characters of the one-read page content summary.
 pub(crate) const MAX_DIGEST_CONTENT_CHARS: usize = 1_200;
@@ -97,37 +96,132 @@ pub(crate) fn summarize_content(nodes: &[SemanticNode], max_chars: usize) -> Str
         .map(|(idx, _)| idx)
         .collect();
     indices.sort_by_key(|idx| (nodes[*idx].document_order, *idx));
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut parts: Vec<String> = Vec::new();
-    let mut used = 0usize;
+    let mut summary = ContentSummary::new(max_chars);
     for idx in indices {
         let node = &nodes[idx];
         let candidate = match node.role.as_str() {
             "textbox" | "combobox" => node.value.as_deref().or(node.name.as_deref()),
             _ => node.name.as_deref(),
         };
-        let Some(text) = candidate else { continue };
-        let text = collapse_whitespace(text);
-        if text.chars().count() < 2 {
-            continue;
+        if let Some(text) = candidate {
+            summary.push(text);
+            if summary.remaining == 0 {
+                break;
+            }
         }
-        if !seen.insert(text.to_ascii_lowercase()) {
-            continue;
+    }
+    summary.finish()
+}
+
+pub(crate) struct ContentSummary {
+    seen: HashSet<String>,
+    parts: Vec<String>,
+    remaining: usize,
+}
+
+impl ContentSummary {
+    pub(crate) fn new(max_chars: usize) -> Self {
+        Self {
+            seen: HashSet::new(),
+            parts: Vec::new(),
+            remaining: max_chars,
+        }
+    }
+
+    fn push(&mut self, text: &str) {
+        let text = collapse_whitespace(text);
+        if text.chars().count() < 2 || !self.seen.insert(text.to_ascii_lowercase()) {
+            return;
         }
         let piece = truncate_digest_text(&text, 160);
-        let separator = if parts.is_empty() { 0 } else { 3 }; // " | "
-        let piece_len = piece.chars().count();
-        if used + separator + piece_len > max_chars {
-            let remaining = max_chars.saturating_sub(used + separator);
-            if remaining >= 12 {
-                parts.push(truncate_digest_text(&text, remaining));
+        let separator = if self.parts.is_empty() { 0 } else { 3 }; // " | "
+        let available = self.remaining.saturating_sub(separator);
+        let len = piece.chars().count();
+        if len > available {
+            if available >= 12 {
+                self.parts.push(truncate_digest_text(&text, available));
             }
-            break;
+            self.remaining = 0;
+        } else {
+            self.remaining = available - len;
+            self.parts.push(piece);
         }
-        used += separator + piece_len;
-        parts.push(piece);
     }
-    parts.join(" | ")
+
+    /// DOM compatibility reads have static visibility evidence, not computed layout.
+    /// Walk the pierced document before ref truncation, skipping input and
+    /// textarea values and the option lists of collapsed selects.
+    pub(crate) fn collect_dom(&mut self, node: &Value, known_frame: &impl Fn(&str) -> bool) {
+        if self.remaining == 0 || node["shadowRootType"] == "user-agent" {
+            return;
+        }
+        if node["nodeType"] == 3 {
+            if let Some(text) = node["nodeValue"].as_str() {
+                self.push(text);
+            }
+            return;
+        }
+        if node["nodeType"] == 1 {
+            let tag = node["nodeName"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let attrs = attributes(node);
+            if matches!(
+                tag.as_str(),
+                "head" | "script" | "style" | "noscript" | "template" | "svg" | "title"
+            ) || statically_hidden(&attrs)
+                || (tag == "input"
+                    && attrs
+                        .get("type")
+                        .is_some_and(|t| t.eq_ignore_ascii_case("hidden")))
+            {
+                return;
+            }
+            if matches!(
+                tag.as_str(),
+                "input" | "button" | "textarea" | "select" | "img" | "a"
+            ) {
+                if let Some(label) = attrs
+                    .get("aria-label")
+                    .or_else(|| attrs.get("placeholder"))
+                    .or_else(|| attrs.get("alt"))
+                {
+                    self.push(label);
+                }
+            }
+            let closed_select = tag == "select"
+                && !attrs.contains_key("multiple")
+                && attrs.get("size").and_then(|s| s.trim().parse::<u32>().ok()) <= Some(1);
+            if matches!(tag.as_str(), "input" | "textarea") || closed_select {
+                return;
+            }
+        }
+        for key in ["children", "shadowRoots"] {
+            if let Some(children) = node[key].as_array() {
+                for child in children {
+                    if self.remaining == 0 {
+                        return;
+                    }
+                    self.collect_dom(child, known_frame);
+                }
+            }
+        }
+        if let Some(document) = node.get("contentDocument") {
+            if node
+                .get("frameId")
+                .or_else(|| document.get("frameId"))
+                .and_then(Value::as_str)
+                .is_some_and(known_frame)
+            {
+                self.collect_dom(document, known_frame);
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> String {
+        self.parts.join(" | ")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

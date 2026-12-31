@@ -401,40 +401,21 @@ fn semantic_digest_value(outcome: &super::engine::SemanticSnapshotOutcome) -> Va
     })
 }
 
-/// Digest for the DOM-ref compatibility snapshot: the same title/URL/primary
-/// control shape; its content summary is the de-duplicated control labels.
 fn dom_refs_digest_value(outcome: &super::engine::SnapshotOutcome) -> Value {
-    let max_chars = super::semantic::MAX_DIGEST_CONTENT_CHARS;
-    let mut seen = std::collections::HashSet::new();
-    let mut parts: Vec<String> = Vec::new();
-    let mut used = 0usize;
-    for (_, entry) in &outcome.refs {
-        let Some(label) = entry.label.as_deref() else {
-            continue;
-        };
-        let text = label.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.chars().count() < 2 || !seen.insert(text.to_ascii_lowercase()) {
-            continue;
-        }
-        let piece = super::semantic::truncate_digest_text(&text, 160);
-        let separator = if parts.is_empty() { 0 } else { 3 }; // " | "
-        let piece_len = piece.chars().count();
-        if used + separator + piece_len > max_chars {
-            break;
-        }
-        used += separator + piece_len;
-        parts.push(piece);
-    }
+    use super::semantic::{
+        truncate_digest_text, MAX_DIGEST_CONTROLS, MAX_DIGEST_CONTROL_TEXT_CHARS,
+    };
+
     let controls: Vec<Value> = outcome
         .refs
         .iter()
-        .filter(|(_, entry)| entry.label.is_some())
-        .take(super::semantic::MAX_DIGEST_CONTROLS)
-        .map(|(ext, entry)| {
+        .filter_map(|(ext, entry)| Some((ext, entry, entry.label.as_deref()?)))
+        .take(MAX_DIGEST_CONTROLS)
+        .map(|(ext, entry, label)| {
             json!({
                 "ref": ext,
                 "role": entry.node_name,
-                "name": entry.label,
+                "name": truncate_digest_text(label, MAX_DIGEST_CONTROL_TEXT_CHARS),
                 "value": Value::Null,
                 "actions": entry.actions.iter().map(|action| action.as_str()).collect::<Vec<_>>(),
             })
@@ -444,7 +425,7 @@ fn dom_refs_digest_value(outcome: &super::engine::SnapshotOutcome) -> Value {
         "title": &outcome.title,
         "url": &outcome.url,
         "controls": controls,
-        "content_summary": parts.join(" | "),
+        "content_summary": &outcome.digest_content_summary,
     })
 }
 
@@ -1003,7 +984,11 @@ impl Tool for BrowserPrepareTool {
             allow_launch,
             foreground,
         };
-        match self.engine.prepare_browser(request).await {
+        let outcome = self.engine.prepare_browser(request).await;
+        let (launches_used, launch_cap) = self
+            .engine
+            .isolated_launch_budget(&session, Some(&owner_transport));
+        let mut result = match outcome {
             Ok(outcome) => {
                 let prepared = outcome.endpoint.is_some();
                 let lifecycle = profile_mode
@@ -1015,9 +1000,6 @@ impl Tool for BrowserPrepareTool {
                         )
                     })
                     .and_then(|mode| isolated_session_lifecycle(&session, &owner_transport, mode));
-                let (launches_used, launch_cap) = self
-                    .engine
-                    .isolated_launch_budget(&session, Some(&owner_transport));
                 let text = format!(
                     "browser_prepare: {} - {} (fresh isolated launches used {launches_used}/{launch_cap})",
                     if prepared {
@@ -1037,11 +1019,6 @@ impl Tool for BrowserPrepareTool {
                     "prepared_pid": outcome.prepared_pid,
                     "side_effects": outcome.side_effects,
                     "attachment": outcome.attachment,
-                    "launch_budget": {
-                        "fresh_launch_cap": launch_cap,
-                        "fresh_launches_used": launches_used,
-                        "fresh_launches_remaining": launch_cap.saturating_sub(launches_used),
-                    },
                 });
                 if let Some(lifecycle) = lifecycle {
                     structured["lifecycle"] = lifecycle;
@@ -1068,7 +1045,15 @@ impl Tool for BrowserPrepareTool {
                 )
             }
             Err(refusal) => refusal.to_tool_result(),
+        };
+        if let Some(structured) = result.structured_content.as_mut() {
+            structured["launch_budget"] = json!({
+                "fresh_launch_cap": launch_cap,
+                "fresh_launches_used": launches_used,
+                "fresh_launches_remaining": launch_cap.saturating_sub(launches_used),
+            });
         }
+        result
     }
 }
 

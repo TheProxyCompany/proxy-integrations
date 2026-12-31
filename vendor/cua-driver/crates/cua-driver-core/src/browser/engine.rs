@@ -49,9 +49,9 @@ use super::reconnect::{ReconnectGates, ReconnectKey};
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::semantic::{
     build_dom_index, build_layout_index, compose_accessibility_tree, parse_viewport,
-    summarize_content, truncate_digest_text, DigestControl, OmissionCounts, SemanticDocument,
-    SemanticNode, DEFAULT_SEMANTIC_NODE_BUDGET, MAX_DIGEST_CONTROLS,
-    MAX_DIGEST_CONTENT_CHARS, MAX_DIGEST_CONTROL_TEXT_CHARS, SEMANTIC_COMPUTED_STYLES,
+    summarize_content, truncate_digest_text, ContentSummary, DigestControl, OmissionCounts,
+    SemanticDocument, SemanticNode, DEFAULT_SEMANTIC_NODE_BUDGET, MAX_DIGEST_CONTENT_CHARS,
+    MAX_DIGEST_CONTROLS, MAX_DIGEST_CONTROL_TEXT_CHARS, SEMANTIC_COMPUTED_STYLES,
 };
 use super::store::{
     format_ref, BrowserStore, BrowserVisibility, FrameIdentity, FrameKind, FrameRef, RefEntry,
@@ -430,6 +430,7 @@ pub(crate) struct SnapshotOutcome {
     pub url: String,
     pub title: String,
     pub refs: Vec<(String, RefEntry)>,
+    pub digest_content_summary: String,
     pub truncated: bool,
     pub oopif: OopifStatus,
 }
@@ -2137,6 +2138,12 @@ impl BrowserEngine {
             .get("frameId")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let mut summary = ContentSummary::new(MAX_DIGEST_CONTENT_CHARS);
+        summary.collect_dom(&root, &|id| {
+            local_tree
+                .as_ref()
+                .is_some_and(|tree| tree.frames.contains_key(id))
+        });
         collect_interactive(&root, root_frame_id.as_deref(), true, &mut collected);
 
         let mut entries: Vec<RefEntry> = Vec::new();
@@ -2203,6 +2210,7 @@ impl BrowserEngine {
                             .get("frameId")
                             .and_then(Value::as_str)
                             .map(str::to_owned);
+                        summary.collect_dom(&child_root, &|id| child_tree.frames.contains_key(id));
                         let mut child_collected = Vec::new();
                         collect_interactive(
                             &child_root,
@@ -2309,6 +2317,7 @@ impl BrowserEngine {
             url,
             title,
             refs: listed,
+            digest_content_summary: summary.finish(),
             truncated,
             oopif,
         })
@@ -2540,9 +2549,7 @@ impl BrowserEngine {
         let complete = document_complete && page.next_offset.is_none();
         let digest_controls = refs
             .iter()
-            .filter(|listed| {
-                listed.node.name.is_some() || listed.node.value.is_some()
-            })
+            .filter(|listed| listed.node.name.is_some() || listed.node.value.is_some())
             .take(MAX_DIGEST_CONTROLS)
             .map(|listed| DigestControl {
                 external: listed.external.clone(),
