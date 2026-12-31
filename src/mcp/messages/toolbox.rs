@@ -149,7 +149,7 @@ fn message_query_schema(search: bool) -> serde_json::Value {
         ),
         (
             "since".to_string(),
-            json!({"type":"string","description":"Inclusive RFC3339 timestamp. Defaults to 24 hours ago for recent reads and 30 days ago for search."}),
+            json!({"type":"string","description":"Inclusive RFC3339 timestamp. Defaults to 24 hours ago for recent reads and 30 days ago for attachment listing. Search covers all history unless since is set."}),
         ),
         (
             "until".to_string(),
