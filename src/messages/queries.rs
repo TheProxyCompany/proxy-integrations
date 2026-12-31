@@ -490,14 +490,11 @@ fn shape_attachment(row: &rusqlite::Row<'_>) -> rusqlite::Result<Attachment> {
     let transfer_name: Option<String> = row.get(2)?;
     let raw_path: Option<String> = row.get(3)?;
     let path = raw_path.as_deref().map(expand_home);
-    let exists = path.as_deref().is_some_and(Path::is_file);
     let database_size = row.get::<_, Option<i64>>(6)?.unwrap_or(0).max(0) as u64;
-    let size_bytes = path
-        .as_deref()
-        .filter(|_| exists)
-        .and_then(|path| std::fs::metadata(path).ok())
-        .map(|metadata| metadata.len())
-        .unwrap_or(database_size);
+    let (exists, size_bytes) = match path.as_ref().and_then(|path| std::fs::metadata(path).ok()) {
+        Some(info) if info.is_file() => (true, info.len()),
+        _ => (false, database_size),
+    };
     let filename = transfer_name.or_else(|| {
         path.as_deref()
             .and_then(Path::file_name)
