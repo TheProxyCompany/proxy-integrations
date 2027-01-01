@@ -391,7 +391,6 @@ pub async fn handle_helper_tool_call(name: &str, arguments: Option<Value>) -> To
         return handle_permission_check(Some(args)).await;
     }
 
-    let mut args = arguments.unwrap_or_else(|| json!({}));
     let required = required_permissions(name, Some(&args));
     match load_permission_status(false).await {
         Ok(status) => {
@@ -401,7 +400,6 @@ pub async fn handle_helper_tool_call(name: &str, arguments: Option<Value>) -> To
         }
         Err(error) => return ToolCallResult::error(error.to_string()),
     }
-    ensure_direct_helper_identity(&mut args);
     if crate::computer::vault::is_vault_tool(name) {
         return crate::computer::vault::handle_vault_tool_call(name, args).await;
     }
