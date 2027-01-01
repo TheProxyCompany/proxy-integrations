@@ -15,6 +15,26 @@ use proxy_node_server::mcp_server::McpToolSurface;
 
 use std::sync::Arc;
 
+#[derive(Debug, Clone)]
+pub struct VaultAutofillRequest {
+    pub service: String,
+    pub account: Option<String>,
+    pub target_app_bundle_id: Option<String>,
+    pub target_origin: Option<String>,
+    pub target_matched: bool,
+    pub mismatch_reason: Option<String>,
+    pub pid: i32,
+    pub window_id: u64,
+    pub element_role: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum VaultAutofillApproval {
+    Approved,
+    PendingMove { move_id: String, reason: String },
+    Denied { reason: String },
+}
+
 #[async_trait]
 pub trait ComputerHost: Send + Sync {
     fn acquire_desktop(&self, agent: Option<&str>, participant: Option<&str>)
@@ -41,6 +61,16 @@ pub trait ComputerHost: Send + Sync {
         agent: Option<&str>,
         participant: Option<&str>,
     ) -> ToolCallResult;
+    async fn check_vault_autofill_approval(
+        &self,
+        _req: &VaultAutofillRequest,
+        _agent: Option<&str>,
+        _participant: Option<&str>,
+    ) -> VaultAutofillApproval {
+        VaultAutofillApproval::Denied {
+            reason: "Vault autofill approval host is not configured".to_string(),
+        }
+    }
 }
 
 pub struct ComputerToolSurface {

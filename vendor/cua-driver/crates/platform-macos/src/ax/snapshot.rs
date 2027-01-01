@@ -21,6 +21,52 @@ impl RetainedElement {
         }
         Self(ptr)
     }
+
+    /// Inspect security-relevant AX metadata (role, subrole, and enclosing
+    /// web-area/window URL) for this retained element.
+    pub fn inspect_security_info(&self) -> ElementSecurityInfo {
+        if self.0 == 0 {
+            return ElementSecurityInfo::default();
+        }
+        let elem = self.0 as AXUIElementRef;
+        unsafe {
+            let role = super::bindings::copy_string_attr(elem, "AXRole");
+            let subrole = super::bindings::copy_string_attr(elem, "AXSubrole");
+            let mut document_url = super::bindings::copy_url_attr(elem)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+
+            let mut cur = super::bindings::copy_element_attr(elem, "AXParent");
+            let mut hops = 0usize;
+            while let Some(node) = cur {
+                if document_url.is_none() {
+                    document_url = super::bindings::copy_url_attr(node)
+                        .or_else(|| super::bindings::copy_string_attr(node, "AXDocument"))
+                        .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+                }
+                let next = if document_url.is_some() || hops >= 64 {
+                    None
+                } else {
+                    super::bindings::copy_element_attr(node, "AXParent")
+                };
+                CFRelease(node as CFTypeRef);
+                cur = next;
+                hops += 1;
+            }
+
+            ElementSecurityInfo {
+                role,
+                subrole,
+                document_url,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ElementSecurityInfo {
+    pub role: Option<String>,
+    pub subrole: Option<String>,
+    pub document_url: Option<String>,
 }
 
 impl Clone for RetainedElement {

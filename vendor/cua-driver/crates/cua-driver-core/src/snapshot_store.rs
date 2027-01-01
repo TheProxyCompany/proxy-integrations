@@ -676,15 +676,21 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
     /// naming it. Snapshot ids are unique per runtime, so a token alone names
     /// its snapshot, window and process.
     pub fn window_id_for_token(&self, token: &str) -> Option<u64> {
+        self.pid_and_window_id_for_token(token)
+            .map(|(_, window_id)| window_id)
+    }
+
+    /// The `(pid, window_id)` pair an `element_token` was minted for.
+    pub fn pid_and_window_id_for_token(&self, token: &str) -> Option<(i32, u64)> {
         let (snapshot_id, _) = parse_token(token)?;
         self.inner
             .lock()
             .unwrap()
-            .values()
-            .find_map(|lane| {
+            .iter()
+            .find_map(|(&pid, lane)| {
                 lane.iter()
                     .find(|snapshot| snapshot.id == snapshot_id)
-                    .map(|snapshot| snapshot.window_id)
+                    .map(|snapshot| (pid, snapshot.window_id))
             })
     }
 

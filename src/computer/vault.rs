@@ -20,6 +20,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::computer::{toolbox, ComputerHost, VaultAutofillApproval, VaultAutofillRequest};
 use crate::ToolCallResultExt as _;
 use proxy_node_server::mcp_protocol::{ToolCallResult, ToolContent, ToolDefinition};
 
@@ -40,10 +41,314 @@ pub fn is_vault_tool(name: &str) -> bool {
 }
 
 pub async fn handle_vault_tool_call(name: &str, args: Value) -> ToolCallResult {
+    handle_vault_tool_call_with_host(None, name, args, None, None).await
+}
+
+pub async fn handle_vault_tool_call_with_host(
+    host: Option<&dyn ComputerHost>,
+    name: &str,
+    args: Value,
+    agent: Option<&str>,
+    participant: Option<&str>,
+) -> ToolCallResult {
     match name {
-        "vault_autofill" => handle_vault_autofill(args).await,
-        "vault_generate_and_fill" => handle_vault_generate_and_fill(args).await,
+        "vault_autofill" => handle_vault_autofill(host, args, agent, participant).await,
+        "vault_generate_and_fill" => {
+            handle_vault_generate_and_fill(host, args, agent, participant).await
+        }
         _ => ToolCallResult::error(format!("Unknown vault tool: {name}")),
+    }
+}
+
+fn is_browser_bundle_id(bundle_id: &str) -> bool {
+    let lower = bundle_id.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "com.apple.safari"
+            | "com.apple.safaritechnologypreview"
+            | "com.google.chrome"
+            | "com.google.chrome.canary"
+            | "com.brave.browser"
+            | "com.microsoft.edgemac"
+            | "company.thebrowser.browser"
+            | "company.thebrowser.dia"
+            | "org.mozilla.firefox"
+            | "org.mozilla.firefoxdeveloperedition"
+            | "com.vivaldi.vivaldi"
+            | "com.operasoftware.opera"
+            | "com.kagi.kagimacos"
+            | "org.chromium.chromium"
+            | "app.zen-browser.zen"
+    )
+}
+
+fn is_blocked_plaintext_app(bundle_id: &str) -> bool {
+    let lower = bundle_id.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "com.apple.notes"
+            | "com.apple.textedit"
+            | "com.apple.terminal"
+            | "com.googlecode.iterm2"
+            | "dev.warp.warp-stable"
+            | "com.mitchellh.ghostty"
+            | "net.kovidgoyal.kitty"
+            | "com.apple.mobilesms"
+    )
+}
+
+fn normalize_service_host(service: &str) -> String {
+    let trimmed = service.trim();
+    if let Some(rest) = trimmed.strip_prefix("op://") {
+        let mut parts = rest.split('/');
+        let _vault = parts.next();
+        if let Some(item) = parts.next().filter(|s| !s.trim().is_empty()) {
+            return normalize_service_host(item);
+        }
+    }
+    if let Ok(url) = reqwest::Url::parse(trimmed) {
+        if let Some(host) = url.host_str() {
+            return host
+                .trim_start_matches("www.")
+                .to_ascii_lowercase();
+        }
+    }
+    let host_part = trimmed
+        .split('/')
+        .next()
+        .unwrap_or(trimmed)
+        .split(':')
+        .next()
+        .unwrap_or(trimmed);
+    host_part
+        .trim_start_matches("www.")
+        .to_ascii_lowercase()
+}
+
+fn extract_origin_host(raw_url: &str) -> Option<(String, String)> {
+    let parsed = reqwest::Url::parse(raw_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let origin = match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    };
+    Some((origin, host))
+}
+
+pub fn hosts_match_service(origin_host: &str, service: &str) -> bool {
+    let origin = origin_host
+        .trim()
+        .trim_start_matches("www.")
+        .to_ascii_lowercase();
+    let svc = normalize_service_host(service);
+    if origin.is_empty() || svc.is_empty() {
+        return false;
+    }
+    if origin == svc || origin.ends_with(&format!(".{svc}")) {
+        return true;
+    }
+    if !svc.contains('.') {
+        // Bare service name like "spotify" matches "spotify.com" or "accounts.spotify.com".
+        if let Some(sld) = origin.split('.').rev().nth(1) {
+            return sld == svc;
+        }
+    }
+    false
+}
+
+pub fn bundle_id_matches_service(bundle_id: &str, service: &str) -> bool {
+    let bid = bundle_id.trim().to_ascii_lowercase();
+    let svc = normalize_service_host(service);
+    if bid.is_empty() || svc.is_empty() {
+        return false;
+    }
+    if bid == svc {
+        return true;
+    }
+    let brand = if svc.contains('.') {
+        svc.split('.').rev().nth(1).unwrap_or(&svc)
+    } else {
+        svc.as_str()
+    };
+    if brand.len() < 3 {
+        return false;
+    }
+    const GENERIC_SEGMENTS: &[&str] = &[
+        "com", "org", "net", "io", "app", "dev", "co", "client", "desktop", "macos", "mac",
+        "electron", "helper", "inc", "corp",
+    ];
+    bid.split('.')
+        .filter(|seg| !GENERIC_SEGMENTS.contains(seg))
+        .any(|seg| seg == brand)
+}
+
+async fn verify_vault_target_and_approval(
+    host: Option<&dyn ComputerHost>,
+    service: &str,
+    account: Option<&str>,
+    pid: Option<i64>,
+    window_id: Option<i64>,
+    password_token: &str,
+    extra_secure_tokens: &[&str],
+    same_window_tokens: &[&str],
+    agent: Option<&str>,
+    participant: Option<&str>,
+) -> Result<(i64, i64), ToolCallResult> {
+    // (a) Verify password element resolves to an AXSecureTextField.
+    let target = toolbox::inspect_element_token_target(pid, window_id, password_token)
+        .map_err(|err| ToolCallResult::error(format!("Vault autofill blocked: {err}")))?;
+
+    if target.role != "AXSecureTextField" {
+        return Err(ToolCallResult::error(format!(
+            "Vault autofill blocked: target element role is '{}' (subrole: {:?}), but secrets may only be filled into an AXSecureTextField",
+            target.role, target.subrole
+        )));
+    }
+    if target.subrole.as_deref() == Some("AXSearchField") {
+        return Err(ToolCallResult::error(
+            "Vault autofill blocked: refusing to fill secret into a search field",
+        ));
+    }
+    if let Some(ref bid) = target.bundle_id {
+        if is_blocked_plaintext_app(bid) {
+            return Err(ToolCallResult::error(format!(
+                "Vault autofill blocked: refusing to fill secret into application '{bid}'"
+            )));
+        }
+    }
+
+    for &tok in extra_secure_tokens {
+        let extra = toolbox::inspect_element_token_target(
+            Some(i64::from(target.pid)),
+            Some(target.window_id as i64),
+            tok,
+        )
+        .map_err(|err| {
+            ToolCallResult::error(format!(
+                "Vault autofill blocked on secondary password field: {err}"
+            ))
+        })?;
+        if extra.role != "AXSecureTextField" {
+            return Err(ToolCallResult::error(format!(
+                "Vault autofill blocked: secondary password field role is '{}', expected AXSecureTextField",
+                extra.role
+            )));
+        }
+    }
+
+    for &tok in same_window_tokens {
+        let _ = toolbox::inspect_element_token_target(
+            Some(i64::from(target.pid)),
+            Some(target.window_id as i64),
+            tok,
+        )
+        .map_err(|err| {
+            ToolCallResult::error(format!(
+                "Vault autofill blocked: companion field does not belong to the verified target window ({err})"
+            ))
+        })?;
+    }
+
+    // (b) Verify target browser tab origin or app bundle ID matches requested service.
+    let is_browser = target
+        .bundle_id
+        .as_deref()
+        .is_some_and(is_browser_bundle_id);
+    let parsed_origin = target
+        .document_url
+        .as_deref()
+        .and_then(extract_origin_host);
+
+    let (target_origin, target_matched, mismatch_reason) = if let Some((origin, origin_host)) =
+        parsed_origin
+    {
+        if hosts_match_service(&origin_host, service) {
+            (Some(origin), true, None)
+        } else {
+            (
+                Some(origin.clone()),
+                false,
+                Some(format!(
+                    "Browser tab origin '{origin}' does not match requested service '{service}'"
+                )),
+            )
+        }
+    } else if is_browser {
+        (
+            None,
+            false,
+            Some(format!(
+                "Could not verify browser tab origin for '{}' against service '{service}'",
+                target.bundle_id.as_deref().unwrap_or("browser")
+            )),
+        )
+    } else if let Some(ref bid) = target.bundle_id {
+        if bundle_id_matches_service(bid, service) {
+            (None, true, None)
+        } else {
+            (
+                None,
+                false,
+                Some(format!(
+                    "Target application '{bid}' does not match requested service '{service}'"
+                )),
+            )
+        }
+    } else {
+        (
+            None,
+            false,
+            Some(format!(
+                "Could not determine target application bundle ID for service '{service}'"
+            )),
+        )
+    };
+
+    // (c) Require Move approval for first-time or mismatched autofill targets.
+    let Some(host) = host else {
+        return Err(ToolCallResult::error(
+            "Vault autofill blocked: approval host is unavailable",
+        ));
+    };
+    let approval_req = VaultAutofillRequest {
+        service: service.to_owned(),
+        account: account.map(str::to_owned),
+        target_app_bundle_id: target.bundle_id.clone(),
+        target_origin: target_origin.clone(),
+        target_matched,
+        mismatch_reason: mismatch_reason.clone(),
+        pid: target.pid,
+        window_id: target.window_id,
+        element_role: target.role.clone(),
+    };
+    match host
+        .check_vault_autofill_approval(&approval_req, agent, participant)
+        .await
+    {
+        VaultAutofillApproval::Approved => Ok((i64::from(target.pid), target.window_id as i64)),
+        VaultAutofillApproval::PendingMove { move_id, reason } => Err(ToolCallResult {
+            content: vec![ToolContent::Text {
+                text: format!(
+                    "Vault autofill requires Move approval ({move_id}): {reason}"
+                ),
+            }],
+            structured_content: Some(json!({
+                "status": "pending_approval",
+                "move_id": move_id,
+                "reason": reason,
+                "service": service,
+                "target_matched": target_matched,
+                "target_origin": target_origin,
+                "target_bundle_id": target.bundle_id,
+            })),
+            is_error: Some(true),
+        }),
+        VaultAutofillApproval::Denied { reason } => Err(ToolCallResult::error(format!(
+            "Vault autofill denied: {reason}"
+        ))),
     }
 }
 
@@ -619,7 +924,12 @@ fn lookup_1password_native(
     None
 }
 
-async fn handle_vault_autofill(args: Value) -> ToolCallResult {
+async fn handle_vault_autofill(
+    host: Option<&dyn ComputerHost>,
+    args: Value,
+    agent: Option<&str>,
+    participant: Option<&str>,
+) -> ToolCallResult {
     let identity = BoundIdentity::from_adapter_args(&args);
     let Some(service) = args
         .get("service")
@@ -667,6 +977,31 @@ async fn handle_vault_autofill(args: Value) -> ToolCallResult {
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let mut same_window_tokens = Vec::new();
+    if let Some(u_tok) = username_token {
+        same_window_tokens.push(u_tok);
+    }
+    if let Some(t_tok) = totp_token {
+        same_window_tokens.push(t_tok);
+    }
+    let (verified_pid, verified_window_id) = match verify_vault_target_and_approval(
+        host,
+        service,
+        account,
+        pid,
+        window_id,
+        password_token,
+        &[],
+        &same_window_tokens,
+        agent,
+        participant,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(refusal) => return refusal,
+    };
+
     let svc = service.to_owned();
     let acc = account.map(str::to_owned);
     let op_acc = op_account.map(str::to_owned);
@@ -687,19 +1022,42 @@ async fn handle_vault_autofill(args: Value) -> ToolCallResult {
 
     let mut filled = Vec::new();
     if let (Some(u_tok), Some(u_val)) = (username_token, cred.username.as_deref()) {
-        if let Err(err) = fill_element(pid, window_id, &identity, u_tok, u_val).await {
+        if let Err(err) = fill_element(
+            Some(verified_pid),
+            Some(verified_window_id),
+            &identity,
+            u_tok,
+            u_val,
+        )
+        .await
+        {
             return ToolCallResult::error(format!("Username autofill failed: {err}"));
         }
         filled.push("username");
     }
-    if let Err(err) = fill_element(pid, window_id, &identity, password_token, &cred.password).await
+    if let Err(err) = fill_element(
+        Some(verified_pid),
+        Some(verified_window_id),
+        &identity,
+        password_token,
+        &cred.password,
+    )
+    .await
     {
         return ToolCallResult::error(format!("Password autofill failed: {err}"));
     }
     filled.push("password");
 
     if let (Some(t_tok), Some(t_val)) = (totp_token, cred.totp.as_deref()) {
-        if let Err(err) = fill_element(pid, window_id, &identity, t_tok, t_val).await {
+        if let Err(err) = fill_element(
+            Some(verified_pid),
+            Some(verified_window_id),
+            &identity,
+            t_tok,
+            t_val,
+        )
+        .await
+        {
             return ToolCallResult::error(format!("TOTP autofill failed: {err}"));
         }
         filled.push("totp");
@@ -759,7 +1117,12 @@ fn store_credential_native(
     stored
 }
 
-async fn handle_vault_generate_and_fill(args: Value) -> ToolCallResult {
+async fn handle_vault_generate_and_fill(
+    host: Option<&dyn ComputerHost>,
+    args: Value,
+    agent: Option<&str>,
+    participant: Option<&str>,
+) -> ToolCallResult {
     let identity = BoundIdentity::from_adapter_args(&args);
     let Some(service) = args
         .get("service")
@@ -805,6 +1168,25 @@ async fn handle_vault_generate_and_fill(args: Value) -> ToolCallResult {
     let pid = args.get("pid").and_then(Value::as_i64);
     let window_id = args.get("window_id").and_then(Value::as_i64);
 
+    let extra_secure: Vec<&str> = confirm_token.into_iter().collect();
+    let (verified_pid, verified_window_id) = match verify_vault_target_and_approval(
+        host,
+        service,
+        Some(account),
+        pid,
+        window_id,
+        password_token,
+        &extra_secure,
+        &[],
+        agent,
+        participant,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(refusal) => return refusal,
+    };
+
     let password = generate_strong_password();
     let svc = service.to_owned();
     let acc = account.to_owned();
@@ -823,14 +1205,30 @@ async fn handle_vault_generate_and_fill(args: Value) -> ToolCallResult {
         );
     }
 
-    if let Err(err) = fill_element(pid, window_id, &identity, password_token, &password).await {
+    if let Err(err) = fill_element(
+        Some(verified_pid),
+        Some(verified_window_id),
+        &identity,
+        password_token,
+        &password,
+    )
+    .await
+    {
         return ToolCallResult::error(format!(
             "Stored credential in [{}], but password field autofill failed: {err}",
             stored.join(", ")
         ));
     }
     if let Some(c_tok) = confirm_token {
-        if let Err(err) = fill_element(pid, window_id, &identity, c_tok, &password).await {
+        if let Err(err) = fill_element(
+            Some(verified_pid),
+            Some(verified_window_id),
+            &identity,
+            c_tok,
+            &password,
+        )
+        .await
+        {
             return ToolCallResult::error(format!(
                 "Stored credential in [{}], but confirm-password autofill failed: {err}",
                 stored.join(", ")

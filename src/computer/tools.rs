@@ -102,5 +102,15 @@ pub async fn handle_tool_call(
             }
         }
     }
+    if crate::computer::vault::is_vault_tool(&call.name) {
+        return crate::computer::vault::handle_vault_tool_call_with_host(
+            Some(host),
+            &call.name,
+            args,
+            agent_id.as_deref(),
+            participant_id.as_deref(),
+        )
+        .await;
+    }
     toolbox::handle_helper_tool_call(&call.name, Some(args)).await
 }
