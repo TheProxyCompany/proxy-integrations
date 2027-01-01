@@ -5,6 +5,34 @@ pub(super) fn query_messages(
     query: &MessageQuery,
     contacts: &ContactMap,
 ) -> Result<Vec<MessageRecord>, MessagesError> {
+    let (mut sql, mut values) = message_select(conn, query);
+    push_page(
+        &mut sql,
+        &mut values,
+        bounded_limit(query.limit),
+        query.offset,
+    );
+    load_messages(conn, &sql, values, contacts)
+}
+
+/// Rows whose plain text, subject, or typedstream body may contain the term.
+/// The typedstream check is a prefilter over the raw blob, so callers confirm
+/// each row against the decoded text before returning it.
+pub(super) fn search_candidates(
+    conn: &Connection,
+    query: &MessageQuery,
+    contacts: &ContactMap,
+    term: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<(Vec<MessageRecord>, usize), MessagesError> {
+    let (mut sql, mut values) = message_select(conn, query);
+    push_text_match(&mut sql, &mut values, term);
+    push_page(&mut sql, &mut values, limit, offset);
+    load_messages_counted(conn, &sql, values, contacts)
+}
+
+fn message_select(conn: &Connection, query: &MessageQuery) -> (String, Vec<SqlValue>) {
     let originator_guid_expr = if has_column(conn, "message", "thread_originator_guid") {
         "NULLIF(m.thread_originator_guid, '')"
     } else {
@@ -21,6 +49,7 @@ pub(super) fn query_messages(
                   NULLIF(h.id, ''), NULLIF(m.service, ''), NULLIF(m.subject, ''),
                   COALESCE(NULLIF(c.guid, ''), NULLIF(c.chat_identifier, ''), 'chat-' || c.ROWID),
                   NULLIF(c.chat_identifier, ''), NULLIF(c.display_name, ''),
+                  (SELECT COUNT(*) FROM chat_handle_join chj WHERE chj.chat_id = c.ROWID),
                   NULLIF(m.associated_message_guid, ''), m.associated_message_type,
                   NULLIF(m.associated_message_emoji, ''),
                   {originator_guid_expr}, {originator_part_expr}
@@ -58,15 +87,71 @@ pub(super) fn query_messages(
         sql.push_str(&format!(" AND {} < ?", normalized_date_sql("m.date")));
         values.push(SqlValue::Integer(to_apple_nanoseconds(until)));
     }
-    sql.push_str(" ORDER BY CAST(m.date AS INTEGER) DESC, m.ROWID DESC LIMIT ? OFFSET ?");
-    values.push(SqlValue::Integer(bounded_limit(query.limit) as i64));
-    values.push(SqlValue::Integer(query.offset as i64));
+    (sql, values)
+}
 
-    let mut statement = conn.prepare(&sql)?;
+fn push_text_match(sql: &mut String, values: &mut Vec<SqlValue>, term: &str) {
+    // SQLite's LOWER folds ASCII only, so the prefilter folds with the same
+    // Unicode lowercase the in-memory confirmation uses. A needle that folds
+    // differently than the raw term still matches the raw column too.
+    let needle = term.trim().to_lowercase();
+    sql.push_str(concat!(
+        " AND (INSTR(PROXY_CASEFOLD(COALESCE(m.text, '')), ?) > 0",
+        " OR INSTR(COALESCE(m.text, ''), ?) > 0",
+        " OR INSTR(PROXY_CASEFOLD(COALESCE(m.subject, '')), ?) > 0",
+        " OR INSTR(COALESCE(m.subject, ''), ?) > 0",
+        " OR (COALESCE(m.text, '') = ''",
+        " AND (INSTR(PROXY_ATTRIBUTED_CASEFOLD(m.attributedBody), ?) > 0",
+        " OR INSTR(CAST(m.attributedBody AS TEXT), ?) > 0)))",
+    ));
+    for value in [
+        needle.clone(),
+        term.trim().to_string(),
+        needle.clone(),
+        term.trim().to_string(),
+        needle.clone(),
+        term.trim().to_string(),
+    ] {
+        values.push(SqlValue::Text(value));
+    }
+}
+
+fn push_page(sql: &mut String, values: &mut Vec<SqlValue>, limit: usize, offset: usize) {
+    // Historical databases mix Apple seconds and nanoseconds in m.date.
+    // Normalize like the since/until filters before ordering.
+    let ordered_date = normalized_date_sql("m.date");
+    sql.push_str(&format!(
+        " ORDER BY {ordered_date} DESC, m.ROWID DESC LIMIT ? OFFSET ?"
+    ));
+    values.push(SqlValue::Integer(limit as i64));
+    values.push(SqlValue::Integer(offset as i64));
+}
+
+fn load_messages(
+    conn: &Connection,
+    sql: &str,
+    values: Vec<SqlValue>,
+    contacts: &ContactMap,
+) -> Result<Vec<MessageRecord>, MessagesError> {
+    Ok(load_messages_counted(conn, sql, values, contacts)?.0)
+}
+
+/// Returns the deduplicated messages and the raw row count before dedupe.
+/// Callers that page through SQL rows advance their cursor by the raw count,
+/// because SQL LIMIT/OFFSET counts joined rows, not deduplicated messages.
+fn load_messages_counted(
+    conn: &Connection,
+    sql: &str,
+    values: Vec<SqlValue>,
+    contacts: &ContactMap,
+) -> Result<(Vec<MessageRecord>, usize), MessagesError> {
+    let mut statement = conn.prepare(sql)?;
     let mut rows = statement.query(params_from_iter(values))?;
     let mut messages = Vec::new();
     let mut seen = HashSet::new();
+    let mut fetched = 0usize;
     while let Some(row) = rows.next()? {
+        fetched += 1;
         let row_id: i64 = row.get(0)?;
         let guid: String = row.get(1)?;
         if !seen.insert(guid.clone()) {
@@ -79,11 +164,13 @@ pub(super) fn query_messages(
         let sender_name = sender
             .as_deref()
             .and_then(|handle| contacts.resolve(handle));
-        let associated_guid: Option<String> = row.get(12)?;
-        let associated_type: Option<i64> = row.get(13)?;
-        let associated_emoji: Option<String> = row.get(14)?;
-        let reply_to_guid: Option<String> = row.get(15)?;
-        let _thread_originator_part: Option<String> = row.get(16)?;
+        let chat_guid: String = row.get(9)?;
+        let participant_count: usize = row.get::<_, i64>(12)?.max(0) as usize;
+        let associated_guid: Option<String> = row.get(13)?;
+        let associated_type: Option<i64> = row.get(14)?;
+        let associated_emoji: Option<String> = row.get(15)?;
+        let reply_to_guid: Option<String> = row.get(16)?;
+        let _thread_originator_part: Option<String> = row.get(17)?;
         let mentions = attributed
             .as_deref()
             .map(extract_attributed_mentions)
@@ -97,7 +184,8 @@ pub(super) fn query_messages(
         messages.push(MessageRecord {
             row_id,
             guid,
-            chat_guid: row.get(9)?,
+            is_group: is_group_chat(&chat_guid, participant_count),
+            chat_guid,
             chat_identifier: row.get(10)?,
             chat_display_name: row.get(11)?,
             sender,
@@ -150,7 +238,7 @@ pub(super) fn query_messages(
         }
         message.reactions = applied_reactions.remove(&message.guid).unwrap_or_default();
     }
-    Ok(messages)
+    Ok((messages, fetched))
 }
 
 fn canonical_message_guid(raw: &str) -> &str {
@@ -172,7 +260,7 @@ fn replies_by_guid(
         .join(",");
     let sql = format!(
         r#"SELECT m.ROWID, COALESCE(NULLIF(m.guid, ''), 'message-' || m.ROWID),
-                  m.text, m.attributedBody, NULLIF(h.id, '')
+                  m.text, m.attributedBody, NULLIF(h.id, ''), COALESCE(m.is_from_me, 0)
            FROM message m
            LEFT JOIN handle h ON h.ROWID = m.handle_id
            WHERE m.guid IN ({placeholders})"#
@@ -189,6 +277,7 @@ fn replies_by_guid(
         let plain_text: Option<String> = row.get(2)?;
         let attributed: Option<Vec<u8>> = row.get(3)?;
         let sender: Option<String> = row.get(4)?;
+        let is_from_me = row.get::<_, i64>(5)? != 0;
         let sender_name = sender
             .as_deref()
             .and_then(|handle| contacts.resolve(handle));
@@ -201,6 +290,7 @@ fn replies_by_guid(
             guid,
             sender,
             sender_name,
+            is_from_me,
             text,
         })
     })?;
@@ -400,14 +490,11 @@ fn shape_attachment(row: &rusqlite::Row<'_>) -> rusqlite::Result<Attachment> {
     let transfer_name: Option<String> = row.get(2)?;
     let raw_path: Option<String> = row.get(3)?;
     let path = raw_path.as_deref().map(expand_home);
-    let exists = path.as_deref().is_some_and(Path::is_file);
     let database_size = row.get::<_, Option<i64>>(6)?.unwrap_or(0).max(0) as u64;
-    let size_bytes = path
-        .as_deref()
-        .filter(|_| exists)
-        .and_then(|path| std::fs::metadata(path).ok())
-        .map(|metadata| metadata.len())
-        .unwrap_or(database_size);
+    let (exists, size_bytes) = match path.as_ref().and_then(|path| std::fs::metadata(path).ok()) {
+        Some(info) if info.is_file() => (true, info.len()),
+        _ => (false, database_size),
+    };
     let filename = transfer_name.or_else(|| {
         path.as_deref()
             .and_then(Path::file_name)

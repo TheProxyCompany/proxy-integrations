@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use crate::mcp::accounts::mail_host::{
-    is_claimed_proxy_ing_email, MailHost, ProxyIngMailMessage, DEFAULT_PROXY_ING_EMAIL,
+    is_claimed_proxy_ing_email, MailHost, MailTimestamp, ProxyIngMailMessage,
+    DEFAULT_PROXY_ING_EMAIL,
 };
 
 pub fn resolve_proxy_ing_account(pool: &Option<Arc<dyn MailHost>>) -> String {
@@ -78,12 +78,16 @@ fn extract_email_address(raw: &str) -> String {
     trimmed.to_ascii_lowercase()
 }
 
+pub(super) fn provider_excludes_proxy_ing(args: &Value) -> bool {
+    args.get("provider")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|lower| !lower.is_empty() && lower != "proxy.ing" && lower != "proxying")
+}
+
 pub(super) fn matches_proxy_ing_filter(args: &Value, local_email: &str) -> bool {
-    if let Some(provider) = args.get("provider").and_then(Value::as_str) {
-        let lower = provider.trim().to_ascii_lowercase();
-        if !lower.is_empty() && lower != "proxy.ing" && lower != "proxying" {
-            return false;
-        }
+    if provider_excludes_proxy_ing(args) {
+        return false;
     }
     if let Some(selector) = explicit_account_selector(args) {
         let lower = extract_email_address(selector);
@@ -176,10 +180,49 @@ pub(super) fn build_proxy_ing_folders(
     ]
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct SearchDateBounds {
+    pub since: Option<MailTimestamp>,
+    pub until: Option<MailTimestamp>,
+}
+
+pub(super) fn parse_search_date_bounds(args: &Value) -> Result<SearchDateBounds, String> {
+    let since = parse_optional_date_arg(args, "since")?;
+    let until = parse_optional_date_arg(args, "until")?;
+    if let (Some(s), Some(u)) = (&since, &until) {
+        if s >= u {
+            return Err("Invalid parameter: 'since' must be before 'until'".to_string());
+        }
+    }
+    Ok(SearchDateBounds { since, until })
+}
+
+fn parse_optional_date_arg(args: &Value, key: &str) -> Result<Option<MailTimestamp>, String> {
+    let Some(raw_val) = args.get(key) else {
+        return Ok(None);
+    };
+    if raw_val.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = raw_val.as_str() else {
+        return Err(format!(
+            "Invalid parameter: '{key}' must be an ISO-8601 timestamp or YYYY-MM-DD date"
+        ));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    MailTimestamp::parse(trimmed).map(Some).ok_or_else(|| {
+        format!("Invalid parameter: '{key}' must be an ISO-8601 timestamp or YYYY-MM-DD date")
+    })
+}
+
 pub(super) fn search_proxy_ing_messages(
     pool: &Option<Arc<dyn MailHost>>,
     args: &Value,
     local_email: &str,
+    date_bounds: SearchDateBounds,
 ) -> (Vec<Value>, usize) {
     let Some(pool) = pool.as_ref() else {
         return (Vec::new(), 0);
@@ -217,14 +260,8 @@ pub(super) fn search_proxy_ing_messages(
         .and_then(Value::as_bool)
         .unwrap_or(false)
         || unread_from_folder;
-    let since_ts = args
-        .get("since")
-        .and_then(Value::as_str)
-        .and_then(parse_iso_timestamp);
-    let until_ts = args
-        .get("until")
-        .and_then(Value::as_str)
-        .and_then(parse_iso_timestamp);
+    let since_ts = date_bounds.since;
+    let until_ts = date_bounds.until;
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
@@ -232,24 +269,19 @@ pub(super) fn search_proxy_ing_messages(
         .clamp(1, 100) as usize;
 
     let messages = db
-        .list_proxy_ing_mail_messages(mailbox_filter, query, limit.saturating_mul(2).min(200))
+        .search_proxy_ing_mail_messages(&crate::mcp::accounts::mail_host::ProxyIngMailSearchQuery {
+            mailbox: mailbox_filter,
+            query,
+            unread_only,
+            subject: subject_filter.as_deref(),
+            sender: sender_filter.as_deref(),
+            since: since_ts.clone(),
+            until: until_ts.clone(),
+            limit,
+        })
         .unwrap_or_default()
         .into_iter()
-        .filter(|m| !unread_only || m.unread)
-        .filter(|m| {
-            subject_filter
-                .as_ref()
-                .is_none_or(|sub| m.subject.to_ascii_lowercase().contains(sub))
-        })
-        .filter(|m| {
-            sender_filter.as_ref().is_none_or(|snd| {
-                m.from_address.to_ascii_lowercase().contains(snd)
-                    || m.from_name
-                        .as_deref()
-                        .is_some_and(|n| n.to_ascii_lowercase().contains(snd))
-            })
-        })
-        .filter(|m| matches_time_bounds(&m.created_at, since_ts, until_ts))
+        .filter(|m| matches_time_bounds(&m.created_at, since_ts.as_ref(), until_ts.as_ref()))
         .take(limit)
         .map(|m| serialize_mcp_mail_message(&m, local_email))
         .collect();
@@ -302,32 +334,16 @@ fn serialize_mcp_mail_message(msg: &ProxyIngMailMessage, local_email: &str) -> V
     val
 }
 
-fn parse_iso_timestamp(raw: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw.trim())
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
-}
-
 fn matches_time_bounds(
     created_at: &str,
-    since: Option<DateTime<Utc>>,
-    until: Option<DateTime<Utc>>,
+    since: Option<&MailTimestamp>,
+    until: Option<&MailTimestamp>,
 ) -> bool {
     if since.is_none() && until.is_none() {
         return true;
     }
-    let Some(ts) = parse_iso_timestamp(created_at) else {
-        return true;
+    let Some(ts) = MailTimestamp::parse(created_at) else {
+        return false;
     };
-    if let Some(s) = since {
-        if ts < s {
-            return false;
-        }
-    }
-    if let Some(u) = until {
-        if ts > u {
-            return false;
-        }
-    }
-    true
+    ts.matches_bounds(since, until)
 }
