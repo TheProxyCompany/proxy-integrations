@@ -41,7 +41,7 @@ pub use schema::{
 };
 
 use crate::IntegrationError;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use reqwest::Url;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};

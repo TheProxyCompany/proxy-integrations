@@ -23,7 +23,7 @@ const TEXT_TO_CHAT: &str = "on run argv
 tell application \"Messages\" to send (item 1 of argv) to chat id (item 2 of argv)
 end run";
 const TEXT_TO_PARTICIPANT: &str = "on run argv
-tell application \"Messages\" to send (item 1 of argv) to participant (item 2 of argv) of 1st account whose service type is iMessage
+tell application \"Messages\" to send (item 1 of argv) to participant (item 2 of argv) of (1st account whose service type is iMessage)
 end run";
 const FILE_TO_CHAT: &str = "on run argv
 set theFile to (POSIX file (item 1 of argv)) as alias
@@ -31,7 +31,7 @@ tell application \"Messages\" to send theFile to chat id (item 2 of argv)
 end run";
 const FILE_TO_PARTICIPANT: &str = "on run argv
 set theFile to (POSIX file (item 1 of argv)) as alias
-tell application \"Messages\" to send theFile to participant (item 2 of argv) of 1st account whose service type is iMessage
+tell application \"Messages\" to send theFile to participant (item 2 of argv) of (1st account whose service type is iMessage)
 end run";
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -81,6 +81,12 @@ pub struct ReviewedMessage {
     pub target: Target,
     pub text: Option<String>,
     pub attachment: Option<ReviewedAttachment>,
+    #[serde(default)]
+    pub is_group: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participants: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +102,26 @@ impl ReviewedMessage {
             Target::Chat { guid, .. } => guid,
             Target::Participant(handle) => handle,
         }
+    }
+
+    pub fn is_group_chat(&self) -> bool {
+        self.is_group
+            || matches!(&self.target, Target::Chat { guid, .. } if super::is_group_chat(guid, self.participants.len()))
+    }
+
+    pub fn display_recipient(&self) -> String {
+        if let Some(display) = self
+            .recipient_display
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            return display.to_string();
+        }
+        if !self.participants.is_empty() {
+            return self.participants.join(", ");
+        }
+        self.recipient().to_string()
     }
 }
 
@@ -115,6 +141,9 @@ impl MessagesStore {
         let mut request = validate(request)?;
         let conn = self.open()?;
         let target = resolve_target(&conn, &request.recipient)?;
+        let contacts = self.load_contacts()?;
+        let (is_group, recipient_display, participants) =
+            resolve_target_metadata(&conn, &target, &contacts);
         let attachment = request
             .attachment
             .as_mut()
@@ -132,6 +161,9 @@ impl MessagesStore {
             target,
             text: request.text,
             attachment,
+            is_group,
+            recipient_display,
+            participants,
         })
     }
 
@@ -149,21 +181,28 @@ impl MessagesStore {
         source: Option<(&Path, &str)>,
         mut runner: impl FnMut(&str, &str, &str) -> Result<(), String>,
     ) -> Result<SendReceipt, MessagesError> {
-        let staged = match (&request.attachment, source) {
-            (Some(attachment), Some((path, digest))) => Some(super::attachment::stage_reviewed(
-                path,
-                &attachment.filename,
-                &attachment.mime_type,
-                digest,
-            )?),
-            (None, None) => None,
-            _ => {
-                return Err(MessagesError::InvalidArgument(
-                    "The reviewed attachment is unavailable".into(),
-                ))
-            }
-        };
+        if request.attachment.is_some() != source.is_some() {
+            return Err(MessagesError::InvalidArgument(
+                "The reviewed attachment is unavailable".into(),
+            ));
+        }
+        let verified = request
+            .attachment
+            .as_ref()
+            .zip(source)
+            .map(|(attachment, (path, digest))| {
+                super::attachment::verify_reviewed_source(
+                    path,
+                    &attachment.filename,
+                    &attachment.mime_type,
+                    digest,
+                )
+            })
+            .transpose()?;
         let conn = self.open()?;
+        let staged = verified
+            .map(|attachment| super::attachment::stage_verified(&self.path, attachment))
+            .transpose()?;
         let target = &request.target;
         let chat_guid = match &target {
             Target::Chat { guid, .. } => Some(guid.clone()),
@@ -325,6 +364,63 @@ pub fn resolve_target(conn: &Connection, recipient: &str) -> Result<Target, Mess
         )));
     }
     Ok(Target::Participant(recipient.to_string()))
+}
+
+fn resolve_target_metadata(
+    conn: &Connection,
+    target: &Target,
+    contacts: &super::ContactMap,
+) -> (bool, Option<String>, Vec<String>) {
+    match target {
+        Target::Participant(handle) => {
+            let display = contacts
+                .resolve(handle)
+                .map(|name| format!("{name} ({handle})"));
+            (false, display, Vec::new())
+        }
+        Target::Chat { row_id, guid } => {
+            let display_name = if super::has_column(conn, "chat", "display_name") {
+                conn.query_row(
+                    "SELECT NULLIF(display_name, '') FROM chat WHERE ROWID = ?1",
+                    params![row_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .flatten()
+            } else {
+                None
+            };
+            let handles: Vec<String> = conn
+                .prepare(
+                    "SELECT h.id FROM chat_handle_join chj JOIN handle h ON h.ROWID = chj.handle_id WHERE chj.chat_id = ?1 ORDER BY h.id",
+                )
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![row_id], |row| row.get::<_, String>(0))
+                        .ok()
+                        .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default();
+            let is_group = super::is_group_chat(guid, handles.len());
+            let participants: Vec<String> = handles
+                .iter()
+                .map(|handle| match contacts.resolve(handle) {
+                    Some(name) => format!("{name} ({handle})"),
+                    None => handle.clone(),
+                })
+                .collect();
+            let recipient_display = if let Some(name) = display_name {
+                Some(name)
+            } else if !is_group && participants.len() == 1 {
+                Some(participants[0].clone())
+            } else {
+                None
+            };
+            (is_group, recipient_display, participants)
+        }
+    }
 }
 
 fn send_with_messages(
