@@ -90,7 +90,7 @@ const DEVICE_NODES: &[&str] = &[
 ];
 
 /// The Mach services a non-GUI process needs to start and log. Everything else
-/// - `com.apple.windowserver.active`, `com.apple.tccd`, `com.apple.pasteboard.1`
+/// `com.apple.windowserver.active`, `com.apple.tccd`, `com.apple.pasteboard.1`
 /// and `com.apple.SecurityServer` among them - stays denied by the profile's
 /// default, which is what keeps the worker away from the Driver's own screen
 /// recording, accessibility and Keychain grants.
