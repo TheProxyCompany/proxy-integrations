@@ -935,7 +935,12 @@ mod permission_tests {
 
     #[test]
     fn bookkeeping_tools_need_no_grant_at_all() {
-        for name in ["list_apps", "get_config", "browser_click", "browser_prepare"] {
+        for name in [
+            "list_apps",
+            "get_config",
+            "browser_click",
+            "browser_prepare",
+        ] {
             let required = required_permissions(name, Some(&json!({})));
             assert_eq!(
                 required,
