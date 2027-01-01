@@ -56,9 +56,7 @@ fn ensure_idle_evictor_spawned() {
                     );
                     #[cfg(target_os = "macos")]
                     {
-                        platform_macos::spaces::SpaceManager::reap_stale_virtual_displays(
-                            cua_driver_core::session::DEFAULT_SESSION_IDLE_TTL,
-                        );
+                        platform_macos::spaces::SpaceManager::reap_stale_virtual_displays();
                     }
                 })
                 .await;
@@ -97,9 +95,7 @@ pub fn reap_spaces_for_session_keys(keys: &[String]) {
             for key in &owned {
                 platform_macos::spaces::SpaceManager::cleanup_session_space(key);
             }
-            platform_macos::spaces::SpaceManager::reap_stale_virtual_displays(
-                cua_driver_core::session::DEFAULT_SESSION_IDLE_TTL,
-            );
+            platform_macos::spaces::SpaceManager::reap_stale_virtual_displays();
         });
     }
     #[cfg(not(target_os = "macos"))]
@@ -123,7 +119,7 @@ pub fn reap_spaces_for_seat(id: &str, conversation_id: &str, participant_id: Opt
     reap_spaces_for_session_keys(&keys);
 }
 
-pub fn reap_spaces_for_agent_turn(agent_id: &str, pid: Option<u32>) {
+pub fn touch_spaces_for_agent_turn(agent_id: &str, pid: Option<u32>) {
     if NATIVE_REGISTRY.get().is_none() {
         return;
     }
@@ -136,7 +132,18 @@ pub fn reap_spaces_for_agent_turn(agent_id: &str, pid: Option<u32>) {
     if let Some(pid) = pid.filter(|&p| p > 0) {
         keys.push(format!("seat:proxy-harness-{pid}"));
     }
-    reap_spaces_for_session_keys(&keys);
+    touch_spaces_for_session_keys(&keys);
+}
+
+pub fn touch_spaces_for_session_keys(keys: &[String]) {
+    #[cfg(target_os = "macos")]
+    if NATIVE_REGISTRY.get().is_some() {
+        for key in keys {
+            platform_macos::spaces::SpaceManager::touch_session_space(key);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = keys;
 }
 
 pub fn reap_child_stopped_spaces(event: &Value) {
@@ -158,34 +165,14 @@ pub fn reap_child_stopped_spaces(event: &Value) {
         }
     }
     #[cfg(target_os = "macos")]
+    if let Some(pid) = event["pid"]
+        .as_u64()
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|p| *p > 0)
     {
-        if !platform_macos::spaces::SpaceManager::has_active_virtual_displays() {
-            return;
-        }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let keys_first = keys.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    for key in &keys_first {
-                        platform_macos::spaces::SpaceManager::cleanup_session_space(key);
-                    }
-                    platform_macos::spaces::SpaceManager::reap_stale_virtual_displays(
-                        cua_driver_core::session::DEFAULT_SESSION_IDLE_TTL,
-                    );
-                })
-                .await;
-                if platform_macos::spaces::SpaceManager::has_active_virtual_displays() {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        platform_macos::spaces::SpaceManager::reap_stale_virtual_displays(
-                            cua_driver_core::session::DEFAULT_SESSION_IDLE_TTL,
-                        );
-                    })
-                    .await;
-                }
-            });
-            return;
-        }
+        spawn_space_cleanup(move || {
+            platform_macos::spaces::SpaceManager::cleanup_process_spaces(pid)
+        });
     }
     reap_spaces_for_session_keys(&keys);
 }
@@ -398,18 +385,21 @@ pub fn window_id_for_element_token(token: &str) -> Option<u64> {
 }
 
 pub async fn handle_helper_tool_call(name: &str, arguments: Option<Value>) -> ToolCallResult {
-    if name == "check_permissions" {
-        return handle_permission_check(arguments).await;
-    }
-
-    match load_permission_status(false).await {
-        Ok(status) if !status.is_granted() => return permission_gate_error(&status),
-        Ok(_) => {}
-        Err(error) => return ToolCallResult::error(error.to_string()),
-    }
-
     let mut args = arguments.unwrap_or_else(|| json!({}));
     ensure_direct_helper_identity(&mut args);
+    if name == "check_permissions" {
+        return handle_permission_check(Some(args)).await;
+    }
+
+    let required = required_permissions(name, Some(&args));
+    match load_permission_status(false).await {
+        Ok(status) => {
+            if let Some(refusal) = permission_gate(&status, required) {
+                return refusal;
+            }
+        }
+        Err(error) => return ToolCallResult::error(error.to_string()),
+    }
     if crate::computer::vault::is_vault_tool(name) {
         return crate::computer::vault::handle_vault_tool_call(name, args).await;
     }
@@ -422,6 +412,7 @@ pub async fn invoke_native_tool(name: &str, args: Value) -> ToolCallResult {
         .get("_session_id")
         .or_else(|| args.get("session"))
         .and_then(Value::as_str)
+        .filter(|_| !matches!(name, "end_session" | "destroy_space"))
         .map(str::to_owned);
     #[cfg(target_os = "macos")]
     if let Some(ref sk) = caller_session {
@@ -684,13 +675,150 @@ fn permission_status_result(status: PermissionStatus) -> ToolCallResult {
     }
 }
 
-fn permission_gate_error(status: &PermissionStatus) -> ToolCallResult {
-    ToolCallResult::error(format!(
-        "Computer Use needs Accessibility and Screen Recording for {}. {} Call check_permissions with prompt=true to raise the macOS prompt, or click {}.",
-        status.holder(),
-        permission_status_text(status).replace('\n', " "),
+/// Which macOS grants one computer use call actually needs.
+///
+/// A click drives the accessibility tree and never reads a pixel, so demanding
+/// Screen Recording for it is a hard block with no benefit. Capture tools read
+/// pixels and do demand it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequiredPermissions {
+    pub accessibility: bool,
+    pub screen_recording: bool,
+}
+
+const NO_GRANT_TOOLS: &[&str] = &[
+    "check_permissions",
+    "get_config",
+    "set_config",
+    "get_guide",
+    "list_apps",
+    "list_windows",
+    "list_spaces",
+    "list_sessions",
+    "get_session",
+    "get_session_state",
+    "get_cursor_position",
+    "get_agent_cursor_state",
+    "get_recording_state",
+    "get_screen_size",
+    "computer_space_status",
+];
+
+const ACCESSIBILITY_ONLY_TOOLS: &[&str] = &[
+    "click",
+    "double_click",
+    "right_click",
+    "move_cursor",
+    "drag",
+    "scroll",
+    "type_text",
+    "press_key",
+    "hotkey",
+    "set_value",
+    "bring_to_front",
+    "launch_app",
+    "kill_app",
+    "invoke_menu",
+    "set_window_frame",
+    "create_space",
+    "destroy_space",
+    "switch_space",
+    "move_window_to_space",
+    "start_session",
+    "end_session",
+    "get_accessibility_tree",
+    "clipboard_read",
+    "clipboard_write",
+    "vault_autofill",
+    "vault_generate_and_fill",
+];
+
+const CAPTURE_TOOLS: &[&str] = &[
+    "get_window_state",
+    "get_desktop_state",
+    "screenshot",
+    "zoom",
+    "verify_state",
+    "computer_describe",
+    "computer_point",
+    "health_report",
+    "run_steps",
+    "run_script",
+    "replay_trajectory",
+    "start_recording",
+];
+
+/// The argument keys that turn an otherwise AX only call into a capture.
+const CAPTURE_ARGUMENT_KEYS: &[&str] = &["capture_after", "screenshot_out_file", "debug_image_out"];
+
+fn bare_tool_name(name: &str) -> &str {
+    name.rsplit_once("__").map_or(name, |(_, bare)| bare)
+}
+
+fn required_permissions(name: &str, arguments: Option<&Value>) -> RequiredPermissions {
+    let name = bare_tool_name(name);
+    if NO_GRANT_TOOLS.contains(&name) || name.starts_with("browser_") {
+        return RequiredPermissions {
+            accessibility: false,
+            screen_recording: false,
+        };
+    }
+    let capture_arguments = arguments.is_some_and(|arguments| {
+        CAPTURE_ARGUMENT_KEYS.iter().any(|key| {
+            arguments
+                .get(*key)
+                .is_some_and(|value| value.as_bool().unwrap_or(true))
+        })
+    });
+    if name.starts_with("omni_perception_") || CAPTURE_TOOLS.contains(&name) || capture_arguments {
+        return RequiredPermissions {
+            accessibility: true,
+            screen_recording: true,
+        };
+    }
+    if ACCESSIBILITY_ONLY_TOOLS.contains(&name) {
+        return RequiredPermissions {
+            accessibility: true,
+            screen_recording: false,
+        };
+    }
+    // An unknown tool keeps the strict gate: never ask for less than before.
+    RequiredPermissions {
+        accessibility: true,
+        screen_recording: true,
+    }
+}
+
+/// Refuse a call only for the grants it actually needs.
+fn permission_gate(
+    status: &PermissionStatus,
+    required: RequiredPermissions,
+) -> Option<ToolCallResult> {
+    let mut missing = Vec::new();
+    if required.accessibility && !status.accessibility {
+        missing.push(format!(
+            "Accessibility for {} (turn on {} in {})",
+            status.holder(),
+            status.app_name,
+            status.accessibility_settings_path
+        ));
+    }
+    if required.screen_recording && !status.screen_recording {
+        missing.push(format!(
+            "Screen Recording for {} (turn on {} in {})",
+            status.holder(),
+            status.app_name,
+            status.screen_recording_settings_path
+        ));
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    Some(ToolCallResult::error(format!(
+        "Computer Use needs {}. Call check_permissions with prompt=true to raise the macOS prompt, or click {}.",
+        missing.join(" and "),
         GRANT_PATH
-    ))
+    )))
 }
 
 fn permission_status_text(status: &PermissionStatus) -> String {
@@ -716,4 +844,126 @@ fn permission_status_text(status: &PermissionStatus) -> String {
         text.push_str("\nmacOS was asked from Proxy's own process. Answer the dialog, then call check_permissions again.");
     }
     text
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+
+    fn status(accessibility: bool, screen_recording: bool) -> PermissionStatus {
+        PermissionStatus {
+            accessibility,
+            screen_recording,
+            prompted: false,
+            bundle_identifier: default_bundle_identifier(),
+            app_name: default_app_name(),
+            accessibility_settings_path: default_accessibility_settings_path(),
+            screen_recording_settings_path: default_screen_recording_settings_path(),
+        }
+    }
+
+    #[test]
+    fn a_click_needs_accessibility_and_never_screen_recording() {
+        let required = required_permissions("click", Some(&json!({"element_token": "s1:4"})));
+        assert_eq!(
+            required,
+            RequiredPermissions {
+                accessibility: true,
+                screen_recording: false
+            }
+        );
+        assert!(
+            permission_gate(&status(true, false), required).is_none(),
+            "a click must run with Accessibility alone"
+        );
+    }
+
+    #[test]
+    fn a_click_that_also_captures_needs_screen_recording() {
+        for key in ["capture_after", "screenshot_out_file", "debug_image_out"] {
+            let arguments = json!({ key: true });
+            let required = required_permissions("click", Some(&arguments));
+            assert!(
+                required.screen_recording,
+                "click with {key} reads pixels and must ask for Screen Recording"
+            );
+            let refusal = permission_gate(&status(true, false), required)
+                .expect("a capture click must be refused without Screen Recording");
+            let text = format!("{:?}", refusal.content);
+            assert!(text.contains("Screen Recording"), "{text}");
+            assert!(!text.contains("Accessibility"), "{text}");
+        }
+        let disabled = required_permissions("click", Some(&json!({"capture_after": false})));
+        assert!(
+            !disabled.screen_recording,
+            "capture_after: false does not capture"
+        );
+    }
+
+    #[test]
+    fn capture_tools_need_both_grants() {
+        for name in [
+            "get_window_state",
+            "get_desktop_state",
+            "screenshot",
+            "verify_state",
+            "run_steps",
+            "start_recording",
+        ] {
+            let required = required_permissions(name, Some(&json!({})));
+            assert!(
+                required.accessibility && required.screen_recording,
+                "{name} reads pixels and must demand Screen Recording"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_only_the_missing_grant() {
+        let refusal = permission_gate(
+            &status(false, true),
+            RequiredPermissions {
+                accessibility: true,
+                screen_recording: true,
+            },
+        )
+        .expect("missing accessibility must be refused");
+        let text = format!("{:?}", refusal.content);
+        assert!(text.contains("Accessibility"), "{text}");
+        assert!(!text.contains("Screen Recording"), "{text}");
+    }
+
+    #[test]
+    fn bookkeeping_tools_need_no_grant_at_all() {
+        for name in [
+            "list_apps",
+            "get_config",
+            "browser_click",
+            "browser_prepare",
+        ] {
+            let required = required_permissions(name, Some(&json!({})));
+            assert_eq!(
+                required,
+                RequiredPermissions {
+                    accessibility: false,
+                    screen_recording: false
+                },
+                "{name} needs no macOS grant"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_tool_still_demands_both_grants() {
+        let required = required_permissions("a_future_tool", Some(&json!({})));
+        assert!(required.accessibility && required.screen_recording);
+    }
+
+    #[test]
+    fn the_mcp_prefix_does_not_change_the_requirement() {
+        assert_eq!(
+            required_permissions("mcp__proxy_computer_use__click", Some(&json!({}))),
+            required_permissions("click", Some(&json!({})))
+        );
+    }
 }

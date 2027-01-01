@@ -141,12 +141,17 @@ pub const HEALTH_MCP_SLUG: &str = "health";
 pub(crate) const HEALTH_MCP_NAME: &str = "Health";
 pub(crate) const HEALTH_MCP_DESCRIPTION: &str =
     "Read recovery, sleep, cycles, and workouts from connected WHOOP accounts.";
+pub const ANOTHER_MCP_INTEGRATION_ID: &str = "int_another_mcp";
+pub const ANOTHER_MCP_SLUG: &str = "another";
+pub(crate) const ANOTHER_MCP_NAME: &str = "Another";
+pub(crate) const ANOTHER_MCP_DESCRIPTION: &str =
+    "Launch and drive Another.app for visual, icon, and editorial side-by-side comparisons.";
 pub const COMPUTER_USE_INTEGRATION_ID: &str = "int_computer_use";
 pub const COMPUTER_USE_SLUG: &str = "computer-use";
 pub(crate) const COMPUTER_USE_NAME: &str = "Computer Use";
 pub(crate) const COMPUTER_USE_DESCRIPTION: &str =
     "Inspect windows and operate approved apps on this Mac.";
-pub const BUILTIN_INTEGRATION_SLUGS: [&str; 10] = [
+pub const BUILTIN_INTEGRATION_SLUGS: [&str; 11] = [
     PROXY_MCP_SLUG,
     PROXY_FEEDBACK_SLUG,
     PARTY_MCP_SLUG,
@@ -156,6 +161,7 @@ pub const BUILTIN_INTEGRATION_SLUGS: [&str; 10] = [
     MAIL_MCP_SLUG,
     CALENDAR_MCP_SLUG,
     HEALTH_MCP_SLUG,
+    ANOTHER_MCP_SLUG,
     COMPUTER_USE_SLUG,
 ];
 
@@ -232,6 +238,10 @@ pub(crate) fn calendar_mcp_url(port: u16) -> String {
 
 pub(crate) fn health_mcp_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/mcp/health")
+}
+
+pub(crate) fn another_mcp_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/mcp/another")
 }
 
 pub(crate) fn default_computer_mcp_port() -> u16 {

@@ -31,6 +31,8 @@ pub struct WindowInfo {
 }
 
 pub(crate) struct WindowEnumeration {
+    pub(crate) list_available: bool,
+    pub(crate) space_membership_complete: bool,
     pub(crate) windows: Vec<WindowInfo>,
     pub(crate) current_space_id: Option<u64>,
 }
@@ -214,6 +216,8 @@ fn enumerate_windows(
     let raw_ref = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) };
     if raw_ref.is_null() {
         return WindowEnumeration {
+            list_available: false,
+            space_membership_complete: false,
             windows: vec![],
             current_space_id,
         };
@@ -341,9 +345,20 @@ fn enumerate_windows(
         });
     }
 
+    let mut space_membership_complete = false;
     if let Some(query) = &space_query {
+        space_membership_complete = query.can_read_membership();
+        let own_pid = std::process::id() as i32;
         for window in &mut results {
-            let space_ids = query.window_space_ids(window.window_id);
+            let space_ids = match query.lookup_window_spaces(window.window_id) {
+                Ok(ids) => ids,
+                Err(_) => {
+                    if window.pid != own_pid {
+                        space_membership_complete = false;
+                    }
+                    None
+                }
+            };
             let display_space_id = space_ids
                 .as_ref()
                 .and_then(|_| query.current_space_for_window(window.window_id));
@@ -352,6 +367,8 @@ fn enumerate_windows(
     }
 
     WindowEnumeration {
+        list_available: true,
+        space_membership_complete,
         windows: results,
         current_space_id,
     }
