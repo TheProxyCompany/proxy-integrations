@@ -27,7 +27,7 @@ pub(super) async fn handle_tool_call(
             })
             .await
         }
-        "messages_get_recent" => match message_query(&args, Duration::hours(24)) {
+        "messages_get_recent" => match message_query(&args, Some(Duration::hours(24))) {
             Ok(query) => {
                 blocking_store(move |store| {
                     let mut messages = store.messages(query)?;
@@ -42,7 +42,7 @@ pub(super) async fn handle_tool_call(
             let Some(term) = string_arg(&args, "query") else {
                 return ToolCallResult::error("query is required");
             };
-            match message_query(&args, Duration::days(30)) {
+            match message_query(&args, None) {
                 Ok(query) => {
                     blocking_store(move |store| {
                         let mut messages = store.search(&term, query)?;
@@ -54,7 +54,7 @@ pub(super) async fn handle_tool_call(
                 Err(error) => ToolCallResult::error(error),
             }
         }
-        "messages_list_attachments" => match message_query(&args, Duration::days(30)) {
+        "messages_list_attachments" => match message_query(&args, Some(Duration::days(30))) {
             Ok(query) => blocking_store(move |store| store.attachments(query)).await,
             Err(error) => ToolCallResult::error(error),
         },
@@ -73,7 +73,12 @@ pub(super) async fn handle_tool_call(
                 Err(error) => ToolCallResult::error(error),
             }
         }
-        "messages_find_contacts" => call_bridge("messages.find_contacts", args).await,
+        "messages_find_contacts" => tokio::task::spawn_blocking(move || find_contacts(args))
+            .await
+            .map_err(|error| format!("Contacts worker failed: {error}"))
+            .and_then(|result| result)
+            .map(ToolCallResult::structured)
+            .unwrap_or_else(ToolCallResult::error),
         "messages_send" => match serde_json::from_value::<SendRequest>(args) {
             Ok(mut request) => {
                 if let Some(ref mut text) = request.text {
@@ -151,22 +156,19 @@ fn lookup_bridge_contact(
     if let Some(cached) = cache.get(trimmed) {
         return cached.clone();
     }
-    let resolved = crate::bridge::call_swift(
-        "messages.find_contacts",
-        &json!({ "query": trimmed, "limit": 1 }),
-    )
-    .ok()
-    .and_then(|value| {
-        value
-            .get("contacts")
-            .and_then(Value::as_array)
-            .and_then(|items| items.first())
-            .and_then(|item| item.get("name"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-    });
+    let resolved = find_contacts(json!({ "query": trimmed, "limit": 1 }))
+        .ok()
+        .and_then(|value| {
+            value
+                .get("contacts")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(|item| item.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        });
     cache.insert(trimmed.to_string(), resolved.clone());
     resolved
 }
@@ -187,14 +189,11 @@ where
     T: serde::Serialize + Send + 'static,
     F: FnOnce(MessagesStore) -> Result<T, crate::messages::MessagesError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
-        let store = MessagesStore::default_for_current_user()?;
-        operation(store)
-    })
-    .await
-    .map_err(|error| format!("Messages worker failed: {error}"))
-    .and_then(|result| result.map_err(|error| error.to_string()))
-    .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
+    tokio::task::spawn_blocking(move || operation(MessagesStore::default_for_current_user()?))
+        .await
+        .map_err(|error| format!("Messages worker failed: {error}"))
+        .and_then(|result| result.map_err(|error| error.to_string()))
+        .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
 }
 
 fn attachment_tool_result(mut value: Value) -> ToolCallResult {
@@ -233,17 +232,17 @@ fn attachment_tool_result(mut value: Value) -> ToolCallResult {
     ToolCallResult::structured(value)
 }
 
-async fn call_bridge(command: &str, args: Value) -> ToolCallResult {
-    match crate::bridge::call_swift_async(command, &args).await {
-        Ok(value) => ToolCallResult::structured(value),
-        Err(error) => ToolCallResult::error(error.to_string()),
-    }
+fn find_contacts(args: Value) -> Result<Value, String> {
+    crate::messages::open_gate::CONTACTS
+        .run(move || crate::bridge::call_swift("messages.find_contacts", &args))
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
 }
 
-fn message_query(args: &Value, default_window: Duration) -> Result<MessageQuery, String> {
+fn message_query(args: &Value, default_window: Option<Duration>) -> Result<MessageQuery, String> {
     let since = match string_arg(args, "since") {
         Some(value) => Some(parse_datetime("since", &value)?),
-        None => Some(Utc::now() - default_window),
+        None => default_window.map(|window| Utc::now() - window),
     };
     let until = string_arg(args, "until")
         .map(|value| parse_datetime("until", &value))
