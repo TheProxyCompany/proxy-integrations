@@ -11,7 +11,7 @@ dirs = "5"
 cua-driver-core = { path = "vendor/cua-driver/crates/cua-driver-core" }
 async-trait = "0.1"
 proxy-node-server = { git = "https://github.com/TheProxyCompany/proxy-node-server", rev = "f23fd57d24cee6bf145c32f2cbd628c0f698d314", features = ["pull-http"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "process", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "process", "net", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
 serde_json = "1"
 mailparse = "0.16"
@@ -24,7 +24,7 @@ sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-rusqlite = { version = "0.39", features = ["bundled"] }
+rusqlite = { version = "0.39", features = ["bundled", "functions"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
