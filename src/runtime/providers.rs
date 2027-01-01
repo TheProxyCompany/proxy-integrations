@@ -14,6 +14,7 @@ use crate::IntegrationError;
 use super::oauth::{OAuthConfig, OAuthTokenRequestFormat};
 use super::{
     IntegrationManager, OAuthAccountIdentity, CALENDAR_MCP_SLUG, HEALTH_MCP_SLUG, MAIL_MCP_SLUG,
+    SPOTIFY_MCP_SLUG,
 };
 
 pub(crate) struct CloudProvider {
@@ -55,6 +56,15 @@ pub(crate) const CLOUD_PROVIDERS: &[CloudProvider] = &[
         identity_url: "https://api.prod.whoop.com/developer/v2/user/profile/basic",
         identity_query: &[],
         parse_identity: parse_whoop_identity,
+    },
+    CloudProvider {
+        key: "spotify",
+        display_name: "Spotify",
+        domain_slugs: &[SPOTIFY_MCP_SLUG],
+        oauth_config: spotify_oauth_config,
+        identity_url: "https://api.spotify.com/v1/me",
+        identity_query: &[],
+        parse_identity: parse_spotify_identity,
     },
 ];
 
@@ -208,6 +218,46 @@ fn whoop_oauth_config() -> OAuthConfig {
     }
 }
 
+// Spotify supports native PKCE without a client secret, using the registered
+// custom URI scheme so macOS and iOS can complete OAuth without relying on
+// Spotify's deprecated localhost redirect URI. PROXY_SPOTIFY_CLIENT_ID allows
+// developers or self-hosters to supply their own Spotify Developer app client id.
+fn spotify_oauth_config() -> OAuthConfig {
+    let client_id = std::env::var("PROXY_SPOTIFY_CLIENT_ID")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default();
+
+    OAuthConfig {
+        client_id,
+        client_secret: None,
+        auth_url: "https://accounts.spotify.com/authorize".to_string(),
+        token_url: "https://accounts.spotify.com/api/token".to_string(),
+        refresh_url: None,
+        scopes: vec![
+            "user-read-email".to_string(),
+            "user-read-private".to_string(),
+            "user-read-playback-state".to_string(),
+            "user-modify-playback-state".to_string(),
+            "user-read-currently-playing".to_string(),
+            "playlist-read-private".to_string(),
+            "playlist-read-collaborative".to_string(),
+            "playlist-modify-public".to_string(),
+            "playlist-modify-private".to_string(),
+            "user-library-read".to_string(),
+            "user-library-modify".to_string(),
+            "user-read-recently-played".to_string(),
+            "user-top-read".to_string(),
+        ],
+        extra_authorization_params: HashMap::new(),
+        token_request_format: OAuthTokenRequestFormat::Form,
+        pkce_required: true,
+        redirect_uri: Some("com.theproxycompany.proxy://oauth2redirect".to_string()),
+        resource: None,
+    }
+}
+
 #[derive(Deserialize)]
 struct GoogleUserInfo {
     sub: String,
@@ -231,6 +281,20 @@ struct WhoopUserInfo {
     email: Option<String>,
     first_name: Option<String>,
     last_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SpotifyImage {
+    url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SpotifyUserInfo {
+    id: String,
+    email: Option<String>,
+    display_name: Option<String>,
+    #[serde(default)]
+    images: Vec<SpotifyImage>,
 }
 
 fn parse_google_identity(
@@ -314,6 +378,33 @@ fn parse_whoop_identity(
         email,
         display_name,
         avatar_url: None,
+    })
+}
+
+fn parse_spotify_identity(
+    payload: serde_json::Value,
+) -> Result<OAuthAccountIdentity, IntegrationError> {
+    let identity: SpotifyUserInfo = serde_json::from_value(payload).map_err(|error| {
+        IntegrationError::Other(format!("Failed to parse Spotify account identity: {error}"))
+    })?;
+    let provider_account_id = identity.id.trim().to_string();
+    if provider_account_id.is_empty() {
+        return Err(IntegrationError::Other(
+            "Spotify account identity did not include an id".to_string(),
+        ));
+    }
+    let email = non_empty(identity.email.as_deref()).unwrap_or_else(|| provider_account_id.clone());
+    let avatar_url = identity
+        .images
+        .iter()
+        .find_map(|image| non_empty(image.url.as_deref()));
+
+    Ok(OAuthAccountIdentity {
+        provider: "spotify".to_string(),
+        provider_account_id,
+        email,
+        display_name: non_empty(identity.display_name.as_deref()),
+        avatar_url,
     })
 }
 
