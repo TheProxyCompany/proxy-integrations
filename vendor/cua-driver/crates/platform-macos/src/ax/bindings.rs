@@ -370,6 +370,20 @@ pub unsafe fn copy_stringish_attr(
     result
 }
 
+/// WebKit can advertise an attribute without providing a readable value.
+///
+/// # Safety
+/// `element` must be a valid, live `AXUIElementRef`.
+pub unsafe fn has_attribute_name(element: AXUIElementRef, attr_name: &str) -> bool {
+    let mut names: CFArrayRef = std::ptr::null();
+    if AXUIElementCopyAttributeNames(element, &mut names) != kAXErrorSuccess || names.is_null() {
+        return false;
+    }
+    let names = CFArray::<CFStr>::wrap_under_create_rule(names);
+    let attribute = CFStr::new(attr_name);
+    names.iter().any(|name| *name == attribute)
+}
+
 /// Get the action names for an AX element.
 ///
 /// # Safety
