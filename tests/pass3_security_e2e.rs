@@ -331,3 +331,39 @@ fn messages_send_rejects_hardlinks_and_enforces_review_to_send_sha256_integrity(
         "runner must not run on digest mismatch"
     );
 }
+
+#[tokio::test]
+async fn mail_get_message_accepts_message_id_alias() {
+    let mail = MailToolSurface::new();
+    let call = ToolCallRequest {
+        name: "mail_get_message".to_string(),
+        arguments: Some(json!({
+            "message_id": "msg-alias-check",
+            "provider": "proxy.ing"
+        })),
+        caller: ToolCaller::Agent,
+        grant: ToolGrant::Seat,
+    };
+    let res = mail
+        .handle_tool_call(&call, Some("agent-1".into()), Some("seat-1".into()))
+        .await;
+    let text = serde_json::to_string(&res.content).unwrap_or_default();
+    assert!(
+        !text.contains("Missing required 'id' parameter"),
+        "message_id alias must resolve instead of failing missing id: {text}"
+    );
+    assert!(
+        text.contains("msg-alias-check"),
+        "resolved message_id must reach mailbox lookup: {text}"
+    );
+    let schema = mail
+        .all_tools()
+        .into_iter()
+        .find(|t| t.name == "mail_get_message")
+        .expect("mail_get_message defined")
+        .input_schema;
+    assert!(
+        schema["properties"]["message_id"].is_object(),
+        "mail_get_message schema must advertise message_id alias: {schema}"
+    );
+}
