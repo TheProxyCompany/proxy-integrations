@@ -302,10 +302,17 @@ impl Tool for GetAgentCursorStateTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        let session = resolve_cursor_key(&args);
+        if cua_driver_core::grounding::CLEAR_PARKED
+            .try_with(|clear| *clear)
+            .unwrap_or(false)
+        {
+            self.state.cursor_registry.clear_parked_window(&session);
+            return ToolResult::text("Cleared parked cursor.");
+        }
         if !self.state.cursor_overlay_available {
             return super::cursor_overlay_unavailable();
         }
-        let session = resolve_cursor_key(&args);
         let registry_state = self.state.cursor_registry.get(&session);
         let enabled = registry_state
             .as_ref()
@@ -313,8 +320,11 @@ impl Tool for GetAgentCursorStateTool {
             .unwrap_or(true);
         let position = registry_state
             .as_ref()
-            .and_then(|state| state.position.as_ref())
-            .map(|position| serde_json::json!({ "x": position.x, "y": position.y }));
+            .and_then(|state| state.position.as_ref());
+        let _ = cua_driver_core::grounding::PARKED.try_with(|slot| {
+            slot.replace(position.and_then(|point| point.window));
+        });
+        let position = position.map(|point| serde_json::json!({"x":point.x,"y":point.y}));
         let motion = crate::cursor::overlay::current_motion(&session);
         let (theme_id, version, profile, fallback, visual) =
             crate::cursor::overlay::current_theme_state(&session).unwrap_or_else(|| {

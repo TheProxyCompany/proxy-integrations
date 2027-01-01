@@ -1,5 +1,6 @@
 //! Cursor configuration and runtime state.
 
+use cua_driver_core::grounding::ParkedCursor;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -33,6 +34,8 @@ impl Default for CursorConfig {
 pub struct CursorPosition {
     pub x: f64,
     pub y: f64,
+    #[serde(skip)]
+    pub window: Option<ParkedCursor>,
 }
 
 /// Full state for a cursor instance.
@@ -123,6 +126,22 @@ impl CursorRegistry {
     }
 
     pub fn update_position(&self, cursor_id: &str, x: f64, y: f64) {
+        self.park(cursor_id, x, y, None);
+    }
+
+    pub fn clear_parked_window(&self, cursor_id: &str) {
+        if cursor_id.is_empty() || cua_driver_core::session::is_session_ended(cursor_id) {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(state) = inner.get_mut(cursor_id) {
+            if let Some(position) = state.position.as_mut() {
+                position.window = None;
+            }
+        }
+    }
+
+    pub fn park(&self, cursor_id: &str, x: f64, y: f64, window: Option<ParkedCursor>) {
         // Write-boundary resurrection guard (see get_or_create): no-op for an
         // ended session id so an in-flight move after session_end can't
         // re-create the cleared cursor. "default" / non-session ids never ended.
@@ -141,7 +160,7 @@ impl CursorRegistry {
                 },
                 position: None,
             });
-        state.position = Some(CursorPosition { x, y });
+        state.position = Some(CursorPosition { x, y, window });
         drop(inner);
         // Notify any embedder of the cursor move so it can render this cursor as
         // an overlay without driving the overlay itself.

@@ -869,6 +869,7 @@ fn advertised_enforcement_for(tool: &str) -> RiskEnforcement {
 /// Highest reviewed risk advertised for a tool. Runtime authorization uses
 /// [`classify_tool_call`] so compound tools can narrow to a typed operation.
 pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
+    let tool = crate::grounding::native_tool(tool);
     let class = match tool {
         // Public driver/OS metadata with no user-content payload.
         "get_screen_size"
@@ -947,6 +948,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         // External/file side effects or generic compound action surfaces.
         "get_desktop_state"
         | "get_window_state"
+        | "locate"
         | "kill_app"
         | "stop_recording"
         | "replay_trajectory"
@@ -1137,22 +1139,31 @@ pub fn authorize_tool_call(
     authorize_tool_call_with_context(tool, args, context.as_ref())
 }
 
-/// Context-aware authorization entry point. The context must originate from
-/// the process-owned registry; caller-supplied session strings or tool
-/// arguments are never authorization inputs.
-pub fn authorize_tool_call_with_context(
+/// Pre-resolution admission check for grounded window calls.
+///
+/// When `pid` is already present on `args`, evaluates the full policy and
+/// manifest immediately. When `pid` is absent (`window_id`-only or parked
+/// target), verifies hard invariants, context expiry, risk classification,
+/// manifest tool allow, and non-denied policy status, treating argument-scoped
+/// YAML/Rego rules as pending until `(pid, window_id)` is resolved and checked
+/// before capture, inference, or state mutation.
+pub fn authorize_tool_admission_with_context(
     tool: &str,
     args: &Value,
     context: &crate::session_authorization::EffectiveAuthorizationContext,
 ) -> Result<RiskAssessment, crate::policy::AuthorizationError> {
-    let tool = crate::tool::renamed_tool(tool).unwrap_or(tool);
+    if args.get("pid").is_some_and(|pid| !pid.is_null()) {
+        return authorize_tool_call_with_context(tool, args, context);
+    }
+    let requested = crate::tool::renamed_tool(tool).unwrap_or(tool);
+    let tool = crate::grounding::native_tool(requested);
     enforce_hard_invariants(tool, args)?;
     if context.is_expired() {
         return Err(crate::policy::AuthorizationError::Denied(
             "authorization context expired".to_owned(),
         ));
     }
-    crate::policy::authorize_tool_call(tool, args)?;
+    crate::policy::authorize_pending_tool_call(requested)?;
     let risk = classify_tool_call(tool, args);
     if risk.class == RiskClass::Unclassified {
         return Err(crate::policy::AuthorizationError::Denied(format!(
@@ -1169,7 +1180,58 @@ pub fn authorize_tool_call_with_context(
         manifest
             .validate_for_mode(mode)
             .map_err(crate::policy::AuthorizationError::Denied)?;
-        match manifest.decision(tool) {
+        match manifest.decision(requested) {
+            crate::session_manifest::ManifestDecision::Allow => {}
+            crate::session_manifest::ManifestDecision::Deny
+            | crate::session_manifest::ManifestDecision::Ask => {
+                return Err(crate::policy::AuthorizationError::Denied(format!(
+                    "capability manifest denies tool '{tool}'"
+                )))
+            }
+            crate::session_manifest::ManifestDecision::Undeclared => {
+                return Err(crate::policy::AuthorizationError::Denied(format!(
+                    "tool '{tool}' is outside the capability manifest"
+                )))
+            }
+        }
+    }
+    Ok(risk)
+}
+
+/// Context-aware authorization entry point. The context must originate from
+/// the process-owned registry; caller-supplied session strings or tool
+/// arguments are never authorization inputs.
+pub fn authorize_tool_call_with_context(
+    tool: &str,
+    args: &Value,
+    context: &crate::session_authorization::EffectiveAuthorizationContext,
+) -> Result<RiskAssessment, crate::policy::AuthorizationError> {
+    let requested = crate::tool::renamed_tool(tool).unwrap_or(tool);
+    let tool = crate::grounding::native_tool(requested);
+    enforce_hard_invariants(tool, args)?;
+    if context.is_expired() {
+        return Err(crate::policy::AuthorizationError::Denied(
+            "authorization context expired".to_owned(),
+        ));
+    }
+    crate::policy::authorize_tool_call(requested, args)?;
+    let risk = classify_tool_call(tool, args);
+    if risk.class == RiskClass::Unclassified {
+        return Err(crate::policy::AuthorizationError::Denied(format!(
+            "tool '{tool}' has no reviewed risk classification"
+        )));
+    }
+    let mode = context.mode();
+    if mode == PermissionMode::Bounded && context.capability_manifest().is_none() {
+        return Err(crate::policy::AuthorizationError::Loading(
+            "bounded mode capability manifest is unavailable".to_owned(),
+        ));
+    }
+    if let Some(manifest) = context.capability_manifest() {
+        manifest
+            .validate_for_mode(mode)
+            .map_err(crate::policy::AuthorizationError::Denied)?;
+        match manifest.decision(requested) {
             crate::session_manifest::ManifestDecision::Allow => manifest
                 .authorize_call(tool, args)
                 .map_err(crate::policy::AuthorizationError::Denied)?,
@@ -1201,6 +1263,7 @@ fn enforce_hard_invariants(
     let process_targeting_tool = matches!(
         tool,
         "click"
+            | "move_cursor"
             | "double_click"
             | "right_click"
             | "drag"
@@ -1216,6 +1279,7 @@ fn enforce_hard_invariants(
             | "move_window_to_space"
             | "get_accessibility_tree"
             | "get_window_state"
+            | "locate"
             | "verify_state"
             | "page"
             | "browser_prepare"

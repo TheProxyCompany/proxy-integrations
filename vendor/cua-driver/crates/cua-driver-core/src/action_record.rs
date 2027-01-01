@@ -483,7 +483,10 @@ impl ActionExecutionRecord {
             .get("path")
             .or_else(|| structured.get("route"))
             .and_then(serde_json::Value::as_str);
-        let transport = transport_from_legacy(tool_name, args, raw_path)?;
+        let transport = match (tool_name, structured["hover_post_route"].as_str()) {
+            ("move_cursor", Some("skylight" | "public_pid")) => ActionTransport::MacosCgEventPid,
+            _ => transport_from_legacy(tool_name, args, raw_path)?,
+        };
         let effect = legacy_effect(structured);
         let actual_delivery =
             actual_delivery_from_legacy(tool_name, args, structured, raw_path, transport, effect);

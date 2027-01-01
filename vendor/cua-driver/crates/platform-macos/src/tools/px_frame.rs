@@ -10,20 +10,96 @@
 //! window's origin there is nothing to add the local point to, so a missing or
 //! stale window is a refusal.
 
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::{
+    grounding::{GroundingFrame, ParkedCursor, ACTION_FRAME},
+    protocol::ToolResult,
+};
 
-use crate::windows::WindowBounds;
+use crate::windows::{WindowBounds, WindowInfo};
 
 /// A window's screen origin plus the physical-pixels-per-logical-point scale
 /// of its `screencapture` output.
 #[derive(Debug, Clone)]
 pub struct WindowPxFrame {
     pub bounds: WindowBounds,
+    pub dimensions: [u32; 2],
     /// Physical capture pixels per logical point (1.0 non-Retina, 2.0 Retina).
     pub scale: f64,
 }
 
 impl WindowPxFrame {
+    pub async fn parked(
+        &self,
+        pid: i32,
+        window_id: u32,
+        pixels: [f64; 2],
+    ) -> Result<ParkedCursor, ToolResult> {
+        self.parked_with_windows(
+            pid,
+            window_id,
+            pixels,
+            crate::windows::pid_on_screen_windows_any_layer,
+        )
+        .await
+    }
+
+    async fn parked_with_windows(
+        &self,
+        pid: i32,
+        window_id: u32,
+        pixels: [f64; 2],
+        list_windows: impl FnOnce(i32) -> Vec<WindowInfo> + Send + 'static,
+    ) -> Result<ParkedCursor, ToolResult> {
+        let frame = match ACTION_FRAME.try_with(|frame| *frame) {
+            Ok(frame) => frame,
+            Err(_) => {
+                let windows = tokio::task::spawn_blocking(move || list_windows(pid))
+                    .await
+                    .map_err(|_| changed_frame())?;
+                GroundingFrame {
+                    pid,
+                    window_id,
+                    bounds: [
+                        self.bounds.x,
+                        self.bounds.y,
+                        self.bounds.width,
+                        self.bounds.height,
+                    ],
+                    native: self.dimensions,
+                    canvas: super::popup_composite::canvas_from_window_list(
+                        pid,
+                        window_id,
+                        &self.bounds,
+                        self.scale,
+                        self.dimensions,
+                        windows,
+                    ),
+                    scale: self.scale,
+                }
+            }
+        };
+        Ok(ParkedCursor { frame, pixels })
+    }
+
+    pub(super) fn contains_or_owned_popup(
+        &self,
+        pid: i32,
+        window_id: u32,
+        screen_x: f64,
+        screen_y: f64,
+    ) -> bool {
+        let local_x = screen_x - self.bounds.x;
+        let local_y = screen_y - self.bounds.y;
+        ((0.0..self.bounds.width).contains(&local_x)
+            && (0.0..self.bounds.height).contains(&local_y))
+            || super::click::target_helpers::screen_point_in_owned_transient_popup(
+                pid,
+                window_id,
+                &self.bounds,
+                screen_x,
+                screen_y,
+            )
+    }
     /// Window-local capture pixels → `(screen_x, screen_y, local_pt_x,
     /// local_pt_y)`. Public PID event routes use the local-point pair for
     /// `CGEventSetWindowLocation`; the SkyLight PID/window-routed click keeps
@@ -33,6 +109,83 @@ impl WindowPxFrame {
         let ly = cy / self.scale;
         (self.bounds.x + lx, self.bounds.y + ly, lx, ly)
     }
+}
+
+fn changed_frame() -> ToolResult {
+    ToolResult::error("The captured window or popup changed. Locate the target again.")
+        .with_structured(serde_json::json!({"code":"cursor_frame_changed"}))
+}
+
+fn captured_frame(frame: GroundingFrame) -> WindowPxFrame {
+    let [x, y, width, height] = frame.bounds;
+    WindowPxFrame {
+        bounds: WindowBounds {
+            x,
+            y,
+            width,
+            height,
+        },
+        dimensions: frame.native,
+        scale: frame.scale,
+    }
+}
+
+pub(super) fn check_grounded_window(
+    frame: GroundingFrame,
+    pid: i32,
+    window_id: u32,
+) -> Result<(), ToolResult> {
+    if (pid, window_id) != (frame.pid, frame.window_id) {
+        return Err(changed_frame());
+    }
+    verify_geometry(frame, crate::windows::all_windows_any_layer(), None)
+}
+
+fn verify_geometry(
+    frame: GroundingFrame,
+    windows: Vec<crate::windows::WindowInfo>,
+    point: Option<[f64; 2]>,
+) -> Result<(), ToolResult> {
+    let base = windows
+        .iter()
+        .find(|win| win.window_id == frame.window_id && win.pid == frame.pid)
+        .ok_or_else(changed_frame)?;
+    let bounds = base.bounds.clone();
+    if [bounds.x, bounds.y, bounds.width, bounds.height] != frame.bounds {
+        return Err(changed_frame());
+    }
+    let popups =
+        super::popup_composite::owned_popups_in(windows, frame.pid, frame.window_id, &bounds);
+    if super::popup_composite::canvas_for_windows(frame.native, &bounds, frame.scale, &popups)
+        != frame.canvas
+    {
+        return Err(changed_frame());
+    }
+    if let Some([x, y]) = point {
+        let contains = |bounds: &WindowBounds| {
+            (bounds.x..bounds.x + bounds.width).contains(&x)
+                && (bounds.y..bounds.y + bounds.height).contains(&y)
+        };
+        if !contains(&bounds) && !popups.iter().any(|popup| contains(&popup.bounds)) {
+            return Err(changed_frame());
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn recheck_grounded_point(screen_x: f64, screen_y: f64) -> Result<(), ToolResult> {
+    let Ok(frame) = ACTION_FRAME.try_with(|frame| *frame) else {
+        return Ok(());
+    };
+    tokio::task::spawn_blocking(move || {
+        verify_geometry(
+            frame,
+            crate::windows::all_windows_any_layer(),
+            Some([screen_x, screen_y]),
+        )
+    })
+    .await
+    .map_err(|_| changed_frame())?
 }
 
 /// Why a window-local pixel action cannot be translated.
@@ -123,7 +276,11 @@ pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, PxFrameE
             reason: e.to_string(),
         })?;
     let scale = validate_capture_frame(window_id, &bounds, pw, ph)?;
-    Ok(WindowPxFrame { bounds, scale })
+    Ok(WindowPxFrame {
+        bounds,
+        dimensions: [pw, ph],
+        scale,
+    })
 }
 
 /// The shared refusal for a pixel action whose window cannot be framed.
@@ -207,6 +364,11 @@ pub fn error_structured(error: &PxFrameError) -> serde_json::Value {
 /// Resolve the frame off the async path, mapping both the task error and the
 /// refusal onto a `ToolResult` the caller can return directly.
 pub async fn resolve_or_refuse(window_id: u32) -> Result<WindowPxFrame, ToolResult> {
+    if let Ok(frame) = ACTION_FRAME.try_with(|frame| *frame) {
+        return (frame.window_id == window_id)
+            .then(|| captured_frame(frame))
+            .ok_or_else(changed_frame);
+    }
     match tokio::task::spawn_blocking(move || resolve_window_px_frame(window_id)).await {
         Ok(Ok(frame)) => Ok(frame),
         Ok(Err(e)) => Err(refusal(&e)),
@@ -222,6 +384,7 @@ mod tests {
 
     fn frame(scale: f64) -> WindowPxFrame {
         WindowPxFrame {
+            dimensions: [(500.0 * scale) as u32; 2],
             bounds: WindowBounds {
                 x: 100.0,
                 y: 580.0,
@@ -230,6 +393,109 @@ mod tests {
             },
             scale,
         }
+    }
+
+    fn popup_windows() -> [WindowInfo; 2] {
+        let base = WindowInfo {
+            window_id: 42,
+            pid: 17,
+            app_name: String::new(),
+            title: String::new(),
+            bounds: frame(2.0).bounds,
+            layer: 0,
+            z_index: 0,
+            is_on_screen: true,
+            current_space_id: None,
+            on_current_space: None,
+            space_ids: None,
+        };
+        let popup = WindowInfo {
+            window_id: 43,
+            layer: 101,
+            bounds: WindowBounds {
+                x: 590.0,
+                y: 630.0,
+                width: 110.0,
+                height: 40.0,
+            },
+            ..base.clone()
+        };
+        [base, popup]
+    }
+
+    #[tokio::test]
+    async fn accessibility_park_accepts_unchanged_popup_and_refuses_closed_or_resized_canvas() {
+        use cua_driver_core::grounding::CursorPoint;
+        for (scale, width) in [(1.0, 600), (2.0, 1200)] {
+            let [base, popup] = popup_windows();
+            let frame = frame(scale);
+            let pixels = [200.0 * scale, 50.0 * scale];
+            let parked = frame
+                .parked_with_windows(base.pid, base.window_id, pixels, move |_| vec![base, popup])
+                .await
+                .unwrap();
+            let current = GroundingFrame {
+                pid: 17,
+                window_id: 42,
+                bounds: [100.0, 580.0, 500.0, 500.0],
+                native: frame.dimensions,
+                canvas: [width, frame.dimensions[1]],
+                scale,
+            };
+            assert_eq!(CursorPoint::Parked(parked).pixels(current).unwrap(), pixels);
+            for canvas in [current.native, [width + 1, current.canvas[1]]] {
+                assert_eq!(
+                    CursorPoint::Parked(parked)
+                        .pixels(GroundingFrame { canvas, ..current })
+                        .unwrap_err()
+                        .structured_content
+                        .unwrap()["code"],
+                    "cursor_frame_changed"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_changes_or_an_unowned_popup_refuse_after_grounding() {
+        let [base, popup] = popup_windows();
+        let windows = vec![base.clone(), popup.clone()];
+        let captured = frame(2.0)
+            .parked_with_windows(base.pid, base.window_id, [0.0; 2], move |_| windows)
+            .await
+            .unwrap()
+            .frame;
+        let point = Some([650.0, 650.0]);
+        assert!(verify_geometry(captured, vec![base.clone(), popup.clone()], point).is_ok());
+        assert!(verify_geometry(
+            captured,
+            vec![base.clone(), popup.clone()],
+            Some([650.0, 700.0])
+        )
+        .is_err());
+        let refuses = |windows| {
+            assert_eq!(
+                verify_geometry(captured, windows, point)
+                    .unwrap_err()
+                    .structured_content
+                    .unwrap()["code"],
+                "cursor_frame_changed"
+            );
+        };
+        refuses(vec![]);
+        refuses(vec![base.clone()]);
+        let mut windows = vec![base, popup];
+        windows[1].pid += 1;
+        refuses(windows.clone());
+        windows[1].pid -= 1;
+        windows[0].pid += 1;
+        refuses(windows.clone());
+        windows[0].pid -= 1;
+        windows[0].bounds.x += 1.0;
+        refuses(windows.clone());
+        windows[0].bounds.x -= 1.0;
+        windows[0].bounds.width += 1.0;
+        refuses(windows);
     }
 
     #[test]
