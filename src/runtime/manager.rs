@@ -131,6 +131,14 @@ impl<'a> IntegrationManager<'a> {
         health_mcp_url
     );
     builtin_http_integration!(
+        ensure_builtin_another_mcp,
+        ANOTHER_MCP_INTEGRATION_ID,
+        ANOTHER_MCP_SLUG,
+        ANOTHER_MCP_NAME,
+        ANOTHER_MCP_DESCRIPTION,
+        another_mcp_url
+    );
+    builtin_http_integration!(
         ensure_builtin_computer_use,
         COMPUTER_USE_INTEGRATION_ID,
         COMPUTER_USE_SLUG,
