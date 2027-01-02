@@ -172,7 +172,7 @@ fn action_record(confirmed: bool, foreground: bool) -> ActionExecutionRecord {
 
 #[derive(Debug, thiserror::Error)]
 #[error("the addressed element did not acquire keyboard focus; no key was dispatched")]
-struct KeyFocusUnconfirmed;
+pub(super) struct KeyFocusUnconfirmed;
 
 fn with_confirmed_key_focus<T>(
     target: Option<usize>,
@@ -196,7 +196,7 @@ fn with_confirmed_key_focus<T>(
     dispatch()
 }
 
-fn delivery_failed(error: anyhow::Error) -> ToolResult {
+pub(super) fn delivery_failed(error: anyhow::Error) -> ToolResult {
     if error.is::<KeyFocusUnconfirmed>() {
         return ToolResult::error(error.to_string()).with_structured(serde_json::json!({
             "code": "target_focus_unconfirmed", "effect": "refused", "dispatched": false,

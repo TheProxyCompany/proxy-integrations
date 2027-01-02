@@ -367,7 +367,7 @@ pub(crate) fn plan_smooth_pixel_scroll(total_dy: i32, total_dx: i32) -> Vec<Smoo
     if mag == 0 {
         return Vec::new();
     }
-    let frame_count = ((mag as usize + 39) / 40).clamp(6, 10);
+    let frame_count = (mag as usize).div_ceil(40).clamp(6, 10);
     let mut steps = Vec::with_capacity(frame_count + 1);
     let mut sent_y = 0i32;
     let mut sent_x = 0i32;
@@ -532,7 +532,10 @@ fn click_at_xy_inner(
     let (x, y) = screen;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    if !matches!(post_mode, MousePostMode::PublicOnly | MousePostMode::HidOnly) {
+    if !matches!(
+        post_mode,
+        MousePostMode::PublicOnly | MousePostMode::HidOnly
+    ) {
         let _ = prepare_and_resolve_background_bounds(pid, wid);
     }
 
