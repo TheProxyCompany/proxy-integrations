@@ -273,6 +273,7 @@ impl Tool for SetValueTool {
                         pid,
                         window_id,
                         &value,
+                        ax_echo_surface,
                     )
                 })
                 .await
@@ -283,10 +284,10 @@ impl Tool for SetValueTool {
         let changes = snapshot.detect_async().await;
 
         let out = match result {
-            Ok(Ok(outcome)) if outcome.not_applied && !ax_echo_surface => {
+            Ok(Ok(outcome)) if outcome.not_applied => {
                 let vcl = crate::input::pointer_toolkit::detect(pid)
                     == Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl);
-                not_applied_result(element_index, vcl)
+                not_applied_result(element_index, vcl, ax_echo_surface)
             }
             Ok(Ok(mut outcome)) => {
                 apply_surface_trust(&mut outcome, ax_echo_surface);
@@ -312,7 +313,23 @@ impl Tool for SetValueTool {
                 }
                 ToolResult::text(msg).with_structured(structured)
             }
-            Ok(Err(e)) => ToolResult::error(format!("set_value failed: {e}")),
+            Ok(Err(e)) => match e.downcast::<UnconfirmedValue>() {
+                Ok(mismatch) => {
+                    let message = match &mismatch.observed {
+                        Some(value) => format!(
+                            "The field shows {value:?}; the requested value was {:?}.",
+                            mismatch.requested
+                        ),
+                        None => mismatch.to_string(),
+                    };
+                    ToolResult::error(message).with_structured(serde_json::json!({
+                        "code": "write_value_unconfirmed", "path": "ax", "surface": "web",
+                        "verified": false, "effect": "unverifiable",
+                        "observed": mismatch.observed, "requested": mismatch.requested,
+                    }))
+                }
+                Err(e) => ToolResult::error(format!("set_value failed: {e}")),
+            },
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         };
         super::click::settle::maybe_append_capture_after(&self.state, &args, out).await
@@ -516,12 +533,20 @@ fn apply_verification_label(outcome: &mut SetValueOutcome) {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The field could not be read after the write.")]
+struct UnconfirmedValue {
+    observed: Option<String>,
+    requested: String,
+}
+
 fn set_value_blocking(
     element_ptr: usize,
     element_index: usize,
     pid: i32,
     window_id: u32,
     value: &str,
+    web: bool,
 ) -> anyhow::Result<SetValueOutcome> {
     let element = element_ptr as AXUIElementRef;
 
@@ -546,15 +571,28 @@ fn set_value_blocking(
             document_edited: None,
         })
     } else {
-        // Default path: write AXValue directly. Numeric controls (AXSlider /
-        // AXStepper) reject a CFString with -25201 and need a CFNumber; text
-        // fields take a CFString. Try numeric first when the value parses as a
-        // number, then fall back to a string write.
-        // Numeric target carried through so we can step toward it if the
-        // direct writes are rejected (SwiftUI AXSlider rejects every AXValue
-        // write with -25200 yet exposes a readable AXValue + increment/decrement
-        // actions).
-        let numeric_target = value.trim().parse::<f64>().ok();
+        // Numeric controls require CFNumber, but text like a ZIP code must keep its zeros.
+        let is_text_input = super::type_text::is_text_input_role(&role);
+        let numeric_target = if is_text_input {
+            None
+        } else {
+            value.trim().parse::<f64>().ok()
+        };
+        // WebKit routes AXValue writes through whichever input currently holds
+        // page focus, overwriting another field if the target is unfocused.
+        if web
+            && is_text_input
+            && super::type_text::is_webkit_web_element(pid, element)
+            && !super::type_text::ensure_web_element_focus(pid, element_ptr, 50)
+        {
+            return Ok(SetValueOutcome {
+                detail: format!("set_value could not focus web input [{element_index}] {role}."),
+                verified: Some(false),
+                changed: Some(false),
+                not_applied: true,
+                document_edited: None,
+            });
+        }
         // Read the value before writing so an unchanged field can be reported as
         // idempotent rather than silently indistinguishable from a fresh write.
         let before = unsafe { copy_string_attr(element, "AXValue") };
@@ -570,30 +608,56 @@ fn set_value_blocking(
             None => unsafe { set_string_attr(element, "AXValue", value) },
         };
         if err == kAXErrorSuccess {
-            let mut after = unsafe { copy_string_attr(element, "AXValue") };
-            let (mut verified, mut changed) = classify_write(
-                before.as_deref(),
-                after.as_deref(),
-                value,
-                numeric_target.is_some(),
-            );
-            // Some apps apply the write a moment later; give it a short
-            // settle before calling it not applied.
             let secure = unsafe { copy_string_attr(element, "AXSubrole") }.as_deref()
                 == Some("AXSecureTextField");
-            for _ in 0..NOT_APPLIED_REREADS {
-                if secure || !write_not_applied(verified, changed) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                after = unsafe { copy_string_attr(element, "AXValue") };
-                (verified, changed) = classify_write(
+            // A controlled input can echo the write before its next render clears it.
+            if web && !secure {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            let mut retries = if web || secure {
+                0
+            } else {
+                NOT_APPLIED_REREADS
+            };
+            let (verified, changed, not_applied) = loop {
+                let after = unsafe { copy_string_attr(element, "AXValue") };
+                let (verified, changed) = classify_write(
                     before.as_deref(),
                     after.as_deref(),
                     value,
                     numeric_target.is_some(),
                 );
-            }
+                let mut rejected = write_not_applied(verified, changed);
+                if web && is_text_input && !secure && verified != Some(true) {
+                    if let Some(observed) = &after {
+                        let has_content = value.contains(char::is_alphanumeric);
+                        if observed.is_empty()
+                            || (has_content && !observed.contains(char::is_alphanumeric))
+                        {
+                            rejected = true;
+                        } else if has_content
+                            && observed
+                                .chars()
+                                .filter(|c| c.is_alphanumeric())
+                                .eq(value.chars().filter(|c| c.is_alphanumeric()))
+                        {
+                            rejected = false;
+                        }
+                    }
+                    if !rejected {
+                        return Err(UnconfirmedValue {
+                            observed: after,
+                            requested: value.to_owned(),
+                        }
+                        .into());
+                    }
+                }
+                if !rejected || retries == 0 {
+                    break (verified, changed, !secure && rejected);
+                }
+                retries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            };
             let suffix = match (verified, changed) {
                 (Some(true), Some(false)) => " Value already matched; write was idempotent.",
                 (Some(true), _) => "",
@@ -602,7 +666,7 @@ fn set_value_blocking(
             };
             // An AX write bypasses NSTextView's edit model, so a document is
             // not marked edited and would never save the new text (DS-07).
-            let document = if changed == Some(true) {
+            let document = if !web && !not_applied && changed == Some(true) {
                 unsafe { crate::document_edit::ensure_marked_after_ax_write(pid, element, true) }
             } else {
                 crate::document_edit::DocumentEdited::NotADocument
@@ -616,7 +680,7 @@ fn set_value_blocking(
                 changed,
                 // A secure text field reads back empty or masked, so its
                 // read-back proves nothing either way.
-                not_applied: !secure && write_not_applied(verified, changed),
+                not_applied,
                 document_edited: document.structured(),
             })
         } else if let Some(target) = numeric_target {
@@ -653,9 +717,16 @@ fn write_not_applied(verified: Option<bool>, changed: Option<bool>) -> bool {
     verified == Some(false) && changed == Some(false)
 }
 
-/// The refusal for a write the app did not apply. Nothing changed, so a
-/// script must stop here instead of carrying on as if it had.
-fn not_applied_result(element_index: usize, vcl: bool) -> ToolResult {
+fn not_applied_result(element_index: usize, vcl: bool, web: bool) -> ToolResult {
+    if web {
+        return ToolResult::error(format!(
+            "The requested web value was not applied to input [{element_index}]."
+        ))
+        .with_structured(serde_json::json!({
+            "code": "write_not_applied", "surface": "web", "path": "ax",
+            "verified": false, "effect": "not_applied",
+        }));
+    }
     let route = if vcl {
         "LibreOffice ignores accessibility value writes and drops background pointer \
          input, so its cells cannot be edited in the background. Editing them needs the \
@@ -666,12 +737,12 @@ fn not_applied_result(element_index: usize, vcl: bool) -> ToolResult {
          keyboard shortcut. If that needs the window in front, bring_to_front only if the \
          user allows it."
     };
-    ToolResult::error(format!(
+    let message = format!(
         "set_value did not take: element [{element_index}] still shows its old value after \
          the write. The app accepted the accessibility write but did not apply it, so nothing \
          changed. {route}"
-    ))
-    .with_structured(serde_json::json!({
+    );
+    ToolResult::error(message).with_structured(serde_json::json!({
         "code": "write_not_applied",
         "path": "ax",
         "verified": false,
@@ -1471,7 +1542,7 @@ mod tests {
         // Unreadable before or after: cannot tell.
         let (verified, changed) = classify_write(None, Some("x"), "y", false);
         assert!(!write_not_applied(verified, changed));
-        let refusal = not_applied_result(4, true);
+        let refusal = not_applied_result(4, true, false);
         assert_eq!(refusal.is_error, Some(true));
         let data = refusal.structured_content.unwrap();
         assert_eq!(data["code"], "write_not_applied");
