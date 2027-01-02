@@ -10,15 +10,28 @@ pub(super) struct Attachment {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) use native::{review_bytes, stage_reviewed, validate_attachment};
+pub(super) use native::{
+    review_bytes, stage_verified, validate_attachment, verify_reviewed_source,
+};
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn stage_reviewed(
+pub(super) enum VerifiedAttachment {}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn stage_verified(
+    _: &Path,
+    verified: VerifiedAttachment,
+) -> Result<(PathBuf, SentAttachment), MessagesError> {
+    match verified {}
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn verify_reviewed_source(
     _: &Path,
     _: &str,
     _: &str,
     _: &str,
-) -> io::Result<(PathBuf, SentAttachment)> {
+) -> io::Result<VerifiedAttachment> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Messages attachments require macOS",
@@ -45,7 +58,7 @@ mod native {
     use super::*;
     use sha2::{Digest, Sha256};
     use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-    use std::io::{Read, Seek};
+    use std::io::{Read, Seek, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -153,8 +166,13 @@ mod native {
             .open(path)
             .map_err(|_| invalid("must be an existing readable regular file"))?;
         let metadata = file.metadata().map_err(|_| invalid("must be readable"))?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
-            return Err(invalid("must be a regular file with one link"));
+        if !metadata.is_file() {
+            return Err(invalid("must be a regular file"));
+        }
+        if metadata.nlink() != 1 {
+            return Err(invalid(
+                "cannot be a hardlinked file; copy it to a standalone file and retry",
+            ));
         }
         let resolved = resolved_path(&file).map_err(|_| invalid("could not be resolved"))?;
         if !resolved.is_absolute() || path_is_forbidden(&resolved, data_root) {
@@ -225,18 +243,26 @@ mod native {
         Ok((filename, receipt.mime_type, bytes))
     }
 
-    fn staging_root() -> io::Result<PathBuf> {
+    fn staging_root(chat_db_path: &Path) -> io::Result<PathBuf> {
+        if let Some(parent) = chat_db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            return Ok(parent.join(".proxy-staging"));
+        }
         let home = dirs::home_dir()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Home directory unavailable"))?;
         Ok(home.join("Library/Messages/.proxy-staging"))
     }
 
-    pub(in crate::messages) fn stage_reviewed(
+    pub(in crate::messages) struct VerifiedAttachment {
+        bytes: Vec<u8>,
+        receipt: SentAttachment,
+    }
+
+    pub(in crate::messages) fn verify_reviewed_source(
         source: &Path,
         filename: &str,
         expected_mime: &str,
         digest: &str,
-    ) -> io::Result<(PathBuf, SentAttachment)> {
+    ) -> io::Result<VerifiedAttachment> {
         let name = Path::new(filename);
         if name.file_name() != Some(name.as_os_str()) {
             return Err(io::Error::other("Invalid attachment name"));
@@ -252,29 +278,52 @@ mod native {
         {
             return Err(io::Error::other("The reviewed attachment is unavailable"));
         }
-        let mime_type = media_type(&mut file, name)?;
+        // Keep the approved bytes, not a path that can change while chat.db opens.
+        let differs = || io::Error::other("Attachment differs from the reviewed copy");
+        let mime_type = media_type(&mut file, name).map_err(|err| {
+            if err.kind() == io::ErrorKind::InvalidData {
+                differs()
+            } else {
+                err
+            }
+        })?;
         if mime_type != expected_mime {
-            return Err(io::Error::other(
-                "Attachment differs from the reviewed copy",
-            ));
+            return Err(differs());
         }
-        let mut attachment = Attachment {
-            file,
+        file.rewind()?;
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take(MAX_ATTACHMENT_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        let size_bytes = bytes.len() as u64;
+        if size_bytes != metadata.len()
+            || header_media_type(&bytes, name).ok() != Some(mime_type)
+            || hex::encode(Sha256::digest(&bytes)) != digest
+        {
+            return Err(differs());
+        }
+        Ok(VerifiedAttachment {
+            bytes,
             receipt: SentAttachment {
                 path: name.into(),
                 mime_type,
-                size_bytes: metadata.len(),
+                size_bytes,
             },
-        };
-        let staged = stage_in(&mut attachment, &staging_root()?, digest)?;
-        Ok((staged, attachment.receipt))
+        })
     }
 
-    fn stage_in(
-        attachment: &mut Attachment,
-        root: &Path,
-        expected_digest: &str,
-    ) -> io::Result<PathBuf> {
+    pub(in crate::messages) fn stage_verified(
+        chat_db_path: &Path,
+        verified: VerifiedAttachment,
+    ) -> Result<(PathBuf, SentAttachment), MessagesError> {
+        let path = chat_db_path.to_owned();
+        crate::messages::open_gate::STORE.run(move || {
+            let root = staging_root(&path)?;
+            let staged = stage_in(&verified, &root)?;
+            Ok((staged, verified.receipt))
+        })?
+    }
+
+    fn stage_in(attachment: &VerifiedAttachment, root: &Path) -> io::Result<PathBuf> {
         if let Err(err) = DirBuilder::new().recursive(true).mode(0o700).create(root) {
             if err.kind() == io::ErrorKind::PermissionDenied {
                 return Err(io::Error::new(
@@ -324,34 +373,12 @@ mod native {
                 attachment.receipt.mime_type,
             ));
             let mut output = OpenOptions::new()
-                .read(true)
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&dest)?;
-            attachment.file.rewind()?;
-            let copied = io::copy(
-                &mut (&mut attachment.file).take(MAX_ATTACHMENT_BYTES + 1),
-                &mut output,
-            )?;
-            if !(1..=MAX_ATTACHMENT_BYTES).contains(&copied)
-                || media_type(&mut output, &dest)? != attachment.receipt.mime_type
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Attachment changed during staging",
-                ));
-            }
-            output.rewind()?;
-            let mut hash = Sha256::new();
-            if io::copy(&mut output.take(MAX_ATTACHMENT_BYTES + 1), &mut hash)? != copied
-                || hex::encode(hash.finalize()) != expected_digest
-            {
-                return Err(io::Error::other(
-                    "Attachment differs from the reviewed copy",
-                ));
-            }
-            attachment.receipt.size_bytes = copied;
+            output.write_all(&attachment.bytes)?;
+            output.sync_data()?;
             Ok(dest)
         })();
         if result.is_err() {

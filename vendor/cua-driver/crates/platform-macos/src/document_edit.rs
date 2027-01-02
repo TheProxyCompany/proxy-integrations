@@ -60,11 +60,7 @@ impl DocumentEdited {
     }
 }
 
-#[link(name = "ApplicationServices", kind = "framework")]
-extern "C" {
-    fn AXValueCreate(the_type: u32, value_ptr: *const std::ffi::c_void) -> *const std::ffi::c_void;
-}
-const AX_VALUE_CF_RANGE: u32 = 4;
+use crate::ax::bindings::{kAXValueCFRangeType, AXValueCreate};
 
 #[repr(C)]
 struct CfRange {
@@ -221,7 +217,7 @@ unsafe fn caret_to_end_of(element: AXUIElementRef) {
         location: len as isize,
         length: 0,
     };
-    let value = AXValueCreate(AX_VALUE_CF_RANGE, &range as *const CfRange as *const _);
+    let value = AXValueCreate(kAXValueCFRangeType, &range as *const CfRange as *const _);
     if !value.is_null() {
         use core_foundation::{base::TCFType, string::CFString};
         let attr = CFString::new("AXSelectedTextRange");

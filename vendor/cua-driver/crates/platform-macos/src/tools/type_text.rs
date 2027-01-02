@@ -33,7 +33,8 @@ use std::sync::Arc;
 
 use crate::apps;
 use crate::ax::bindings::{
-    copy_string_attr, focused_element_of_pid, kAXErrorSuccess, set_string_attr, AXUIElementRef,
+    copy_string_attr, focused_element_of_pid, has_attribute_name, is_attribute_settable,
+    kAXErrorSuccess, set_string_attr, AXUIElementRef,
 };
 use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
@@ -417,11 +418,7 @@ impl Tool for TypeTextTool {
 
         let electron_background_ax_unsafe = element_ptr.is_some()
             && crate::browser::electron_js::ElectronJs::is_electron(pid)
-            && electron_background_ax_ancestry_is_unsafe(classify_target_web_area(
-                pid,
-                element_ptr,
-                window_id,
-            ));
+            && target_in_web_area(pid, element_ptr, window_id);
         if let Some(refusal) = electron_background_ax_refusal(
             delivery_mode,
             element_ptr.is_some(),
@@ -575,18 +572,7 @@ impl Tool for TypeTextTool {
                     verified,
                     delivered_chars,
                 } = outcome;
-                // SURFACE-AWARE VERIFICATION. On any web-content surface -
-                // Chromium/WebKit/Electron - AXValue is not independent renderer
-                // evidence. It can report a changed value after either an AX write
-                // or synthesized keystrokes while the renderer/DOM still observes
-                // no edit (the Slack-search AND Chrome-on-X false-confirms). Detect
-                // this at the ELEMENT level (an `AXWebArea` ancestor) so it covers
-                // every browser + Electron uniformly, yet a browser's OWN native
-                // chrome (address bar, toolbar) stays trusted. Probe ONLY when a
-                // path with AXValue-only verification would otherwise confirm, so
-                // native types and already-unverified deliveries pay nothing.
-                let target_is_web_content = verified
-                    && path_has_untrusted_web_readback(path)
+                let target_is_web_content = path_has_untrusted_web_readback(path, verified)
                     && target_in_web_area(pid, element_ptr, window_id);
                 let verification = surface_verification(path, verified, target_is_web_content);
                 let verified = verification.verified;
@@ -607,7 +593,7 @@ impl Tool for TypeTextTool {
                          result via the screenshot."
                     } else {
                         "For a browser tab use the `page` tool (it drives the DOM); for an \
-                         embedded web view, re-type with the px form (x,y)."
+                         embedded web view, check the screenshot before retrying."
                     };
                     (
                         "📨 Sent (unverified)",
@@ -701,6 +687,9 @@ impl Tool for TypeTextTool {
                     }
                     s
                 })
+            }
+            Ok(Err(e)) if e.is::<super::press_key::KeyFocusUnconfirmed>() => {
+                super::press_key::delivery_failed(e)
             }
             Ok(Err(e)) => ToolResult::error(format!("type_text failed: {e}")),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -861,8 +850,8 @@ fn synthesis_refusal_result(
     ToolResult::error(message).with_structured(structured)
 }
 
-fn path_has_untrusted_web_readback(path: &str) -> bool {
-    path == PATH_AX || path == PATH_KEY_EVENTS || path == PATH_KEY_EVENTS_FG
+fn path_has_untrusted_web_readback(path: &str, verified: bool) -> bool {
+    matches!(path, PATH_AX | PATH_KEY_EVENTS) || (verified && path == PATH_KEY_EVENTS_FG)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -877,7 +866,7 @@ fn surface_verification(
     target_is_web_content: bool,
 ) -> SurfaceVerification {
     let untrusted_web_readback =
-        verified && target_is_web_content && path_has_untrusted_web_readback(path);
+        target_is_web_content && path_has_untrusted_web_readback(path, verified);
     SurfaceVerification {
         verified: verified && !untrusted_web_readback,
         untrusted_web_readback,
@@ -1147,6 +1136,38 @@ fn read_axvalue_bound(
 /// browser's OWN native chrome (address bar, toolbar) has no `AXWebArea`
 /// ancestor, so it stays trusted. Walks a bounded ancestor chain; each
 /// `AXParent` copy is released, and it stops at the window/app boundary.
+/// WebKit2 web elements expose `AXPerformsOwnTextStitching` (unlike AppKit,
+/// Gecko, and Blink) and carry two WebKit-specific AX quirks: `AXSelectedText`
+/// advertises settable yet drops writes, and unfocused `AXValue` writes route
+/// through whichever input currently holds page focus.
+pub(super) fn is_webkit_web_element(pid: i32, element: AXUIElementRef) -> bool {
+    matches!(
+        bundle_id_of(pid).as_str(),
+        "com.apple.Safari" | "com.apple.SafariTechnologyPreview"
+    ) || unsafe { has_attribute_name(element, "AXPerformsOwnTextStitching") }
+}
+
+/// Focus a web input and wait briefly for `AXFocused` to settle.
+/// Returns `true` immediately when the element already holds keyboard focus.
+pub(super) fn ensure_web_element_focus(pid: i32, element_ptr: usize, budget_ms: u64) -> bool {
+    use crate::input::ax_actions::{element_has_keyboard_focus, focus_element};
+    use std::time::{Duration, Instant};
+    if element_has_keyboard_focus(pid, element_ptr) {
+        return true;
+    }
+    let deadline = Instant::now() + Duration::from_millis(budget_ms);
+    let _ = focus_element(element_ptr);
+    while Instant::now() < deadline {
+        if element_has_keyboard_focus(pid, element_ptr) {
+            // A focus handler can immediately redirect to a sibling.
+            std::thread::sleep(Duration::from_millis(15));
+            return element_has_keyboard_focus(pid, element_ptr);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
 pub(super) fn target_in_web_area(
     pid: i32,
     element_ptr_and_idx: Option<(usize, Option<usize>)>,
@@ -1168,13 +1189,6 @@ enum WebAreaClassification {
 }
 
 fn web_readback_is_untrusted(classification: WebAreaClassification) -> bool {
-    matches!(
-        classification,
-        WebAreaClassification::WebContent | WebAreaClassification::WindowFocusUnavailable
-    )
-}
-
-fn electron_background_ax_ancestry_is_unsafe(classification: WebAreaClassification) -> bool {
     !matches!(classification, WebAreaClassification::NonWebContent)
 }
 
@@ -1211,7 +1225,7 @@ fn classify_target_web_area(
         let mut cur = start;
         let mut cur_owned = start_owned;
         let mut classification = WebAreaClassification::Incomplete;
-        for _ in 0..40 {
+        for _ in 0..128 {
             match copy_string_attr(cur, "AXRole").as_deref() {
                 Some("AXWebArea") => {
                     classification = WebAreaClassification::WebContent;
@@ -1391,11 +1405,18 @@ fn cgevent_type_verified(
     // window's remembered first responder by now and this write lands *after*
     // it rather than being clobbered by it. Re-applying once on a failed
     // read-back covers apps that install their responder slightly late.
+    let in_web_area = target_in_web_area(pid, element_ptr_and_idx, window_id);
     if let Some((ptr, _)) = element_ptr_and_idx {
-        let _ = crate::input::ax_actions::focus_element(ptr);
-        if settle_ms > 0 && !crate::input::ax_actions::is_element_focused(pid, ptr) {
-            std::thread::sleep(FOCUS_REAPPLY_DELAY);
+        if in_web_area {
+            if !ensure_web_element_focus(pid, ptr, if settle_ms == 0 { 50 } else { 120 }) {
+                return Err(super::press_key::KeyFocusUnconfirmed.into());
+            }
+        } else {
             let _ = crate::input::ax_actions::focus_element(ptr);
+            if settle_ms > 0 && !crate::input::ax_actions::is_element_focused(pid, ptr) {
+                std::thread::sleep(FOCUS_REAPPLY_DELAY);
+                let _ = crate::input::ax_actions::focus_element(ptr);
+            }
         }
     }
     // First-keystroke settle (foreground rung only - caller passes `settle_ms > 0`).
@@ -1406,6 +1427,13 @@ fn cgevent_type_verified(
     // sites pass 0 - they have no front transition and must not pay this latency.
     if settle_ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+        if in_web_area
+            && element_ptr_and_idx.is_some_and(|(ptr, _)| {
+                !crate::input::ax_actions::element_has_keyboard_focus(pid, ptr)
+            })
+        {
+            return Err(super::press_key::KeyFocusUnconfirmed.into());
+        }
     }
     crate::input::keyboard::type_text_with_delay(pid, text, delay_ms)?;
 
@@ -1420,7 +1448,7 @@ fn cgevent_type_verified(
         text,
         deadline,
         || read_axvalue_bound(pid, element_ptr_and_idx, window_id),
-        || target_in_web_area(pid, element_ptr_and_idx, window_id),
+        || in_web_area,
     ))
 }
 
@@ -1785,67 +1813,59 @@ fn type_text_in_key_window(
     if let Some((element, owns, idx_opt)) = ax_target {
         let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
         let title = unsafe { copy_string_attr(element, "AXTitle") }.unwrap_or_default();
-        let err = unsafe { set_string_attr(element, "AXSelectedText", text) };
-        // Classify the atomic write before considering synthesis. Complete AX
-        // delivery returns immediately. Partial delivery is surfaced as such
-        // instead of appending the full payload again. When synthesis would
-        // exceed its transport-safe budget, rejected/unchanged AX writes fail
-        // safely and unreadable AX state is reported as indeterminate.
-        let after = unsafe { copy_string_attr(element, "AXValue") };
-        let ax_progress = if err == kAXErrorSuccess {
-            Some(typed_progress(before.as_deref(), after.as_deref(), text))
+        let in_web_area = target_in_web_area(pid, Some((element as usize, idx_opt)), window_id);
+        // Gecko applies AXSelectedText inside AXWebArea; WebKit and Blink drop it.
+        let needs_keys = in_web_area && !is_gecko_identity(&bundle_id_of(pid));
+        let accepted = unsafe {
+            !needs_keys
+                && is_attribute_settable(element, "AXSelectedText")
+                && set_string_attr(element, "AXSelectedText", text) == kAXErrorSuccess
+        };
+        let delivery = if accepted {
+            let (complete, delivered) = await_typed_delivery(
+                before.as_deref(),
+                text,
+                std::time::Instant::now() + std::time::Duration::from_millis(120),
+                || unsafe { copy_string_attr(element, "AXValue") },
+                || false,
+            );
+            // A stale web read cannot rule out a pending insert. Never replay it.
+            if complete || delivered.is_some_and(|n| n > 0) || in_web_area {
+                let document = if complete && !in_web_area {
+                    unsafe {
+                        crate::document_edit::ensure_marked_after_ax_write(pid, element, false)
+                    }
+                } else {
+                    crate::document_edit::DocumentEdited::NotADocument
+                };
+                let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
+                Some(TypeTextOutcome {
+                    detail: format!(
+                        " into{idx_str} {role} \"{title}\"{}",
+                        document.note().trim_end_matches('.')
+                    ),
+                    path: PATH_AX,
+                    verified: complete,
+                    delivered_chars: delivered.filter(|&n| n > 0 || complete),
+                })
+            } else {
+                ax_attempt = if delivered == Some(0) {
+                    AxAttempt::Unchanged
+                } else {
+                    AxAttempt::Unverifiable
+                };
+                None
+            }
         } else {
+            ax_attempt = AxAttempt::Rejected;
             None
         };
-        // AXValue is not renderer evidence in web content. An unchanged echo
-        // there cannot prove that zero characters landed, so blind retry is
-        // unsafe even though no synthesis has run yet.
-        let unchanged_web_readback = ax_progress == Some(TypedProgress::Unchanged)
-            && target_in_web_area(pid, Some((element as usize, idx_opt)), window_id);
-        // An AX insert bypasses NSTextView's edit model, so a document is
-        // not marked edited and would never save the new text (DS-07).
-        let document = if ax_progress == Some(TypedProgress::Complete) {
-            unsafe { crate::document_edit::ensure_marked_after_ax_write(pid, element, false) }
-        } else {
-            crate::document_edit::DocumentEdited::NotADocument
-        };
         if owns {
-            unsafe {
-                CFRelease(element as _);
-            }
+            unsafe { CFRelease(element as _) };
         }
-        if ax_progress == Some(TypedProgress::Complete) {
-            let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
-            return Ok(TypeTextDelivery::Typed(TypeTextOutcome {
-                detail: format!(
-                    " into{idx_str} {role} \"{title}\"{}",
-                    document.note().trim_end_matches('.')
-                ),
-                path: PATH_AX,
-                verified: true,
-                delivered_chars: Some(text.chars().count()),
-            }));
+        if let Some(outcome) = delivery {
+            return Ok(TypeTextDelivery::Typed(outcome));
         }
-        if let Some(TypedProgress::Partial(delivered_chars)) = ax_progress {
-            let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
-            return Ok(TypeTextDelivery::Typed(TypeTextOutcome {
-                detail: format!(" via partial AX write into{idx_str} {role} \"{title}\""),
-                path: PATH_AX,
-                verified: false,
-                delivered_chars: Some(delivered_chars),
-            }));
-        }
-        ax_attempt = match ax_progress {
-            Some(TypedProgress::Unchanged) if unchanged_web_readback => AxAttempt::Unverifiable,
-            Some(TypedProgress::Unchanged) => AxAttempt::Unchanged,
-            Some(TypedProgress::Unverifiable) => AxAttempt::Unverifiable,
-            None => AxAttempt::Rejected,
-            Some(TypedProgress::Complete | TypedProgress::Partial(_)) => unreachable!(),
-        };
-        tracing::debug!(
-            "AX write did not land for {role} \"{title}\" (err={err}); \
-             falling back to CGEvent keystrokes"
-        );
     } else {
         tracing::debug!("No focused element for pid {pid}; using CGEvent keystrokes");
     }
@@ -1903,7 +1923,7 @@ unsafe fn focused_accepts_text(element: AXUIElementRef) -> bool {
         })
 }
 
-fn is_text_input_role(role: &str) -> bool {
+pub(super) fn is_text_input_role(role: &str) -> bool {
     matches!(
         role,
         "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
@@ -2431,22 +2451,13 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_web_ancestry_only_fails_closed_for_electron_background_ax() {
-        assert!(electron_background_ax_ancestry_is_unsafe(
-            WebAreaClassification::Incomplete
-        ));
-        assert!(electron_background_ax_ancestry_is_unsafe(
-            WebAreaClassification::WindowFocusUnavailable
-        ));
-        assert!(!electron_background_ax_ancestry_is_unsafe(
-            WebAreaClassification::NonWebContent
-        ));
-
-        assert!(!web_readback_is_untrusted(
-            WebAreaClassification::Incomplete
-        ));
+    fn incomplete_web_ancestry_fails_closed() {
+        assert!(web_readback_is_untrusted(WebAreaClassification::Incomplete));
         assert!(web_readback_is_untrusted(
             WebAreaClassification::WindowFocusUnavailable
+        ));
+        assert!(!web_readback_is_untrusted(
+            WebAreaClassification::NonWebContent
         ));
     }
 

@@ -18,7 +18,7 @@ pub trait MessageApprovalHost: Send + Sync {
 }
 
 use proxy_node_server::mcp_protocol::{
-    ServerInfo, ToolCallRequest, ToolCallResult, ToolCaller, ToolDefinition,
+    ServerInfo, ToolCallRequest, ToolCallResult, ToolCaller, ToolDefinition, ToolGrant,
 };
 use proxy_node_server::mcp_server::McpToolSurface;
 
@@ -44,6 +44,26 @@ impl McpToolSurface for MessagesToolSurface {
 
     fn session_prefix(&self) -> &'static str {
         "messages-session-"
+    }
+
+    fn participant_grant(&self, _: &str) -> ToolGrant {
+        // A writer seat may PROPOSE a message. MessageApprovalHost stages the
+        // Move and the owner approves it. Remote callers are narrowed to Seat by
+        // the tunnel, so a guest still cannot see messages_send.
+        ToolGrant::Writer
+    }
+
+    fn allows_unattributed_owner(&self) -> bool {
+        false
+    }
+
+    fn harness_seat_may_call(&self, name: &str) -> bool {
+        name != "messages_send" && self.tools.iter().any(|tool| tool.name == name)
+    }
+
+    fn map_writer_may_call(&self, name: &str) -> bool {
+        // messages_send reaches MessageApprovalHost, never the send path directly.
+        self.tools.iter().any(|tool| tool.name == name)
     }
 
     fn server_info(&self) -> ServerInfo {

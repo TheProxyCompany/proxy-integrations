@@ -141,7 +141,7 @@ impl MessagesStore {
         let mut request = validate(request)?;
         let conn = self.open()?;
         let target = resolve_target(&conn, &request.recipient)?;
-        let contacts = self.load_contacts();
+        let contacts = self.load_contacts()?;
         let (is_group, recipient_display, participants) =
             resolve_target_metadata(&conn, &target, &contacts);
         let attachment = request
@@ -181,21 +181,28 @@ impl MessagesStore {
         source: Option<(&Path, &str)>,
         mut runner: impl FnMut(&str, &str, &str) -> Result<(), String>,
     ) -> Result<SendReceipt, MessagesError> {
-        let staged = match (&request.attachment, source) {
-            (Some(attachment), Some((path, digest))) => Some(super::attachment::stage_reviewed(
-                path,
-                &attachment.filename,
-                &attachment.mime_type,
-                digest,
-            )?),
-            (None, None) => None,
-            _ => {
-                return Err(MessagesError::InvalidArgument(
-                    "The reviewed attachment is unavailable".into(),
-                ))
-            }
-        };
+        if request.attachment.is_some() != source.is_some() {
+            return Err(MessagesError::InvalidArgument(
+                "The reviewed attachment is unavailable".into(),
+            ));
+        }
+        let verified = request
+            .attachment
+            .as_ref()
+            .zip(source)
+            .map(|(attachment, (path, digest))| {
+                super::attachment::verify_reviewed_source(
+                    path,
+                    &attachment.filename,
+                    &attachment.mime_type,
+                    digest,
+                )
+            })
+            .transpose()?;
         let conn = self.open()?;
+        let staged = verified
+            .map(|attachment| super::attachment::stage_verified(&self.path, attachment))
+            .transpose()?;
         let target = &request.target;
         let chat_guid = match &target {
             Target::Chat { guid, .. } => Some(guid.clone()),

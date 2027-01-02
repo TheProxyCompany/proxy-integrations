@@ -26,7 +26,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Machine-readable code carried in the capture error.
@@ -42,49 +42,146 @@ const APPROVALS_RELATIVE_PATH: &str =
 /// How long a "no consent yet" answer is reused before the file is read again.
 const NEGATIVE_RECHECK: Duration = Duration::from_secs(2);
 
-/// Error when an implicit capture would raise the consent alert, `None` when
-/// the capture may run.
-pub fn capture_blocked_reason() -> Option<String> {
-    static RECORDED: AtomicBool = AtomicBool::new(false);
-    static LAST_MISS: Mutex<Option<Instant>> = Mutex::new(None);
+const PRE_READ_TIMEOUT: Duration = Duration::from_millis(500);
+const BREAKER_COOLDOWN: Duration = Duration::from_secs(10);
+pub const CONSENT_TIMEOUT_CODE: &str = "direct_capture_consent_timeout";
 
-    if RECORDED.load(Ordering::Relaxed) {
-        return None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeError {
+    Timeout,
+    WorkerPanicked,
+    SpawnFailed(std::io::ErrorKind),
+}
+
+type Outcome = Result<ConsentState, ProbeError>;
+
+struct Attempt {
+    end: Instant,
+    result: OnceLock<Outcome>,
+}
+
+enum Probe {
+    Idle,
+    Reading(Arc<Attempt>),
+    MissingUntil(Instant),
+    CoolingUntil(Instant),
+}
+
+pub struct ConsentProbeGate {
+    recorded: AtomicBool,
+    probe: Mutex<Probe>,
+    changed: Condvar,
+}
+
+impl Default for ConsentProbeGate {
+    fn default() -> Self {
+        Self::new()
     }
-    if std::env::var(ALLOW_ALERT_ENV).is_ok_and(|value| value == "1") {
-        return None;
-    }
-    let Some(bundle) = own_app_bundle() else {
-        // A bare binary is not the responsible app; its alert names the
-        // terminal or host, which this check cannot look up.
-        return None;
-    };
-    if !macos_has_direct_capture_consent() {
-        RECORDED.store(true, Ordering::Relaxed);
-        return None;
-    }
-    if let Ok(last) = LAST_MISS.lock() {
-        if last.is_some_and(|at| at.elapsed() < NEGATIVE_RECHECK) {
-            return Some(blocked_message(&bundle));
+}
+
+impl ConsentProbeGate {
+    const fn new() -> Self {
+        Self {
+            recorded: AtomicBool::new(false),
+            probe: Mutex::new(Probe::Idle),
+            changed: Condvar::new(),
         }
+    }
+
+    pub fn check(&'static self, read: impl FnOnce() -> ConsentState + Send + 'static) -> Outcome {
+        let mut probe = self.probe.lock().unwrap();
+        if self.recorded.load(Ordering::Relaxed) {
+            return Ok(ConsentState::Recorded);
+        }
+        let now = Instant::now();
+        let attempt = match &*probe {
+            Probe::Reading(active) => Arc::clone(active),
+            Probe::CoolingUntil(end) if now < *end => return Err(ProbeError::Timeout),
+            Probe::MissingUntil(end) if now < *end => return Ok(ConsentState::Missing),
+            _ => {
+                let attempt = Arc::new(Attempt {
+                    end: now + PRE_READ_TIMEOUT,
+                    result: OnceLock::new(),
+                });
+                let worker = Arc::clone(&attempt);
+                std::thread::Builder::new()
+                    .name("cua-consent-plist-read".into())
+                    .spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+                            .map_err(|_| ProbeError::WorkerPanicked);
+                        self.finish(worker, result);
+                    })
+                    .map_err(|error| ProbeError::SpawnFailed(error.kind()))?;
+                *probe = Probe::Reading(Arc::clone(&attempt));
+                attempt
+            }
+        };
+        // A retry may start before a waiter wakes. Return only this attempt's outcome.
+        loop {
+            if let Some(result) = attempt.result.get() {
+                return *result;
+            }
+            let now = Instant::now();
+            if now >= attempt.end {
+                return Err(ProbeError::Timeout);
+            }
+            probe = self
+                .changed
+                .wait_timeout(probe, attempt.end - now)
+                .unwrap()
+                .0;
+        }
+    }
+
+    fn finish(&self, attempt: Arc<Attempt>, result: Outcome) {
+        let mut probe = self.probe.lock().unwrap();
+        let now = Instant::now();
+        let result = if now >= attempt.end {
+            Err(ProbeError::Timeout)
+        } else {
+            result
+        };
+        *probe = match result {
+            Err(ProbeError::Timeout) => Probe::CoolingUntil(now + BREAKER_COOLDOWN),
+            Err(_) => Probe::Idle,
+            Ok(ConsentState::Missing) => Probe::MissingUntil(now + NEGATIVE_RECHECK),
+            Ok(ConsentState::Recorded | ConsentState::Unknown) => {
+                self.recorded.store(true, Ordering::Relaxed);
+                Probe::Idle
+            }
+        };
+        let _ = attempt.result.set(result);
+        self.changed.notify_all();
+    }
+}
+
+/// Error when an implicit capture would raise the consent alert or the
+/// preflight could not finish in time, `None` when the capture may run.
+pub fn capture_blocked_reason() -> Option<String> {
+    static GATE: ConsentProbeGate = ConsentProbeGate::new();
+    if GATE.recorded.load(Ordering::Relaxed)
+        || std::env::var(ALLOW_ALERT_ENV).is_ok_and(|value| value == "1")
+    {
+        return None;
+    }
+    // Bare binaries cannot identify the responsible host app.
+    let bundle = own_app_bundle()?;
+    if !macos_has_direct_capture_consent() {
+        GATE.recorded.store(true, Ordering::Relaxed);
+        return None;
     }
     let home = std::env::var_os("HOME")?;
-    let bundle_id = crate::tools::main_bundle_identifier();
-    match consent_state(
+    let app = bundle.clone();
+    match GATE.check(move || consent_state(
         &Path::new(&home).join(APPROVALS_RELATIVE_PATH),
-        &bundle,
-        bundle_id.as_deref(),
-    ) {
-        ConsentState::Recorded | ConsentState::Unknown => {
-            RECORDED.store(true, Ordering::Relaxed);
-            None
-        }
-        ConsentState::Missing => {
-            if let Ok(mut last) = LAST_MISS.lock() {
-                *last = Some(Instant::now());
-            }
-            Some(blocked_message(&bundle))
-        }
+        &app,
+        crate::tools::main_bundle_identifier().as_deref(),
+    )) {
+        Ok(ConsentState::Recorded | ConsentState::Unknown) => None,
+        Ok(ConsentState::Missing) => Some(blocked_message(&bundle)),
+        Err(ProbeError::WorkerPanicked) => Some("direct_capture_consent_worker_failed: screen capture skipped. The consent reader panicked. Try again.".into()),
+        Err(ProbeError::SpawnFailed(kind)) => Some(format!("direct_capture_consent_worker_failed: screen capture skipped. Could not start the consent reader ({kind}). Try again.")),
+        Err(ProbeError::Timeout) => Some(format!("{CONSENT_TIMEOUT_CODE}: screen capture skipped. Reading ScreenCaptureApprovals.plist did not finish in time. A macOS privacy service (replayd or tccd) or a pending system prompt may be delaying access. The accessibility tree is unaffected.")),
     }
 }
 
@@ -104,7 +201,7 @@ fn blocked_message(bundle: &Path) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConsentState {
+pub enum ConsentState {
     Recorded,
     Missing,
     /// The file exists but could not be read or parsed: do not block on a

@@ -41,6 +41,8 @@ pub enum OAuthTokenRequestFormat {
 /// OAuth state stored while the browser authorization flow is in progress.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthPendingState {
+    #[serde(default)]
+    pub expires_at: Option<i64>,
     pub state: String,
     pub code_verifier: Option<String>,
     #[serde(default)]
@@ -177,6 +179,7 @@ impl OAuthFlow {
         (
             url,
             OAuthPendingState {
+                expires_at: Some(Utc::now().timestamp() + 600),
                 state,
                 code_verifier,
                 redirect_uri: Some(redirect_uri),
@@ -414,6 +417,7 @@ pub fn parse_callback_url(url: &str) -> Result<(String, String), IntegrationErro
 
 pub fn decode_pending_state(raw: &str) -> OAuthPendingState {
     serde_json::from_str(raw).unwrap_or_else(|_| OAuthPendingState {
+        expires_at: None,
         state: raw.to_string(),
         code_verifier: None,
         redirect_uri: None,

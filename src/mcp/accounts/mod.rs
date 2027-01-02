@@ -9,6 +9,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::mcp::accounts::mail_host::MailHost;
+pub use crate::mcp::accounts::toolbox::calendar::{
+    deliver_calendar_create_event, staged_calendar_sha256, CalendarApprovalHost,
+    CalendarCreateEventRequest,
+};
 use proxy_node_server::mcp_protocol::{
     ServerInfo, ToolCallRequest, ToolCallResult, ToolDefinition, ToolGrant,
 };
@@ -21,6 +25,7 @@ pub struct MailToolSurface {
 
 pub struct CalendarToolSurface {
     tools: Vec<ToolDefinition>,
+    host: Option<Arc<dyn CalendarApprovalHost>>,
 }
 
 pub struct HealthToolSurface {
@@ -59,6 +64,14 @@ impl CalendarToolSurface {
     pub fn new() -> Self {
         Self {
             tools: toolbox::calendar::tools(),
+            host: None,
+        }
+    }
+
+    pub fn with_host(host: Arc<dyn CalendarApprovalHost>) -> Self {
+        Self {
+            tools: toolbox::calendar::tools(),
+            host: Some(host),
         }
     }
 }
@@ -88,7 +101,11 @@ impl McpToolSurface for MailToolSurface {
     }
 
     fn participant_grant(&self, _: &str) -> ToolGrant {
-        ToolGrant::Seat
+        // A writer seat holds the local writer grant and may PROPOSE mail. The host
+        // still stages a Move and the owner still approves it, and the send
+        // permission still gates delivery. Remote callers arrive through the
+        // tunnel, which narrows them to Seat or Nothing, so guests stay read-only.
+        ToolGrant::Writer
     }
 
     fn allows_unattributed_owner(&self) -> bool {
@@ -96,7 +113,19 @@ impl McpToolSurface for MailToolSurface {
     }
 
     fn harness_seat_may_call(&self, name: &str) -> bool {
-        name == "mail_reply" || self.tools.iter().any(|tool| tool.name == name)
+        matches!(
+            name,
+            "mail_list_accounts"
+                | "mail_list_folders"
+                | "mail_search_messages"
+                | "mail_get_message"
+        )
+    }
+
+    fn map_writer_may_call(&self, name: &str) -> bool {
+        // Every mail tool, including the Move-gated send and draft tools. The
+        // approval host decides delivery, so a writer can only ever propose.
+        self.tools.iter().any(|tool| tool.name == name)
     }
 
     fn server_info(&self) -> ServerInfo {
@@ -133,6 +162,31 @@ impl McpToolSurface for CalendarToolSurface {
         "calendar-session-"
     }
 
+    fn participant_grant(&self, _: &str) -> ToolGrant {
+        // Same rule as mail: a writer may propose a Move-gated event, a remote
+        // caller narrowed to Seat may not even see the tool.
+        ToolGrant::Writer
+    }
+
+    fn allows_unattributed_owner(&self) -> bool {
+        false
+    }
+
+    fn harness_seat_may_call(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "calendar_list_accounts"
+                | "calendar_list_calendars"
+                | "calendar_list_events"
+                | "calendar_search_events"
+        )
+    }
+
+    fn map_writer_may_call(&self, name: &str) -> bool {
+        // calendar_create_event reaches the approval host, never the provider.
+        self.tools.iter().any(|tool| tool.name == name)
+    }
+
     fn server_info(&self) -> ServerInfo {
         ServerInfo {
             name: "calendar".to_string(),
@@ -151,7 +205,7 @@ impl McpToolSurface for CalendarToolSurface {
         agent_id: Option<String>,
         participant_id: Option<String>,
     ) -> ToolCallResult {
-        tools::handle_calendar_tool_call(call, agent_id, participant_id).await
+        tools::handle_calendar_tool_call(call, self.host.clone(), agent_id, participant_id).await
     }
 }
 
