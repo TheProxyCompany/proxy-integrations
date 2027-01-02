@@ -413,7 +413,7 @@ pub fn write_missed_click_crop_from_png(
     let x0 = (cx - i64::from(crop_w) / 2).clamp(0, max_x0) as u32;
     let y0 = (cy - i64::from(crop_h) / 2).clamp(0, max_y0) as u32;
 
-    let mut cropped: ImageBuffer<Rgba<u8>, Vec<u8>> =
+    let cropped: ImageBuffer<Rgba<u8>, Vec<u8>> =
         image::imageops::crop_imm(&full, x0, y0, crop_w, crop_h).to_image();
     // Pad onto exact 280x180 canvas if the source window was smaller than 280x180.
     let (canvas, local_x, local_y) = if crop_w < CROP_WIDTH || crop_h < CROP_HEIGHT {
@@ -427,7 +427,6 @@ pub fn write_missed_click_crop_from_png(
     } else {
         let lx = (native_px_x - f64::from(x0)).clamp(0.0, f64::from(crop_w - 1));
         let ly = (native_px_y - f64::from(y0)).clamp(0.0, f64::from(crop_h - 1));
-        (&mut cropped, lx, ly);
         (cropped, lx, ly)
     };
 
