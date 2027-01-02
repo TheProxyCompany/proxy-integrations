@@ -10,10 +10,10 @@ repository = "https://github.com/TheProxyCompany/proxy-integrations"
 dirs = "5"
 cua-driver-core = { path = "vendor/cua-driver/crates/cua-driver-core" }
 async-trait = "0.1"
-proxy-node-server = { git = "https://github.com/TheProxyCompany/proxy-node-server", rev = "412a2a2cace20cae55802d494d539d598a19ded5", features = ["pull-http"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "process", "net", "io-util"] }
+proxy-node-server = { git = "https://github.com/TheProxyCompany/proxy-node-server", rev = "0796963df82a53169ebbf2dc753fe3c21dfd9537", features = ["pull-http"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
 serde_json = "1"
+html2text = "0.14"
 mailparse = "0.16"
 email_address = "0.2"
 urlencoding = "2.1"
@@ -24,7 +24,7 @@ sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-rusqlite = { version = "0.39", features = ["bundled"] }
+rusqlite = { version = "0.39", features = ["bundled", "functions"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 

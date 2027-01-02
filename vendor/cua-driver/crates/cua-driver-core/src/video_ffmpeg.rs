@@ -1,7 +1,7 @@
 //! ffmpeg-subprocess video backend (Windows + Linux).
 //!
 //! macOS uses native ScreenCaptureKit in `platform_macos::video_sckit`
-//! - that backend doesn't need ffmpeg and doesn't carry the TCC
+//! that backend doesn't need ffmpeg and doesn't carry the TCC
 //! per-binary subprocess gotcha. This file is the cross-platform
 //! fallback for OSes where we ship a subprocess pipeline instead.
 //!

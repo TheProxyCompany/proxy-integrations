@@ -1,1 +1,3 @@
 /target/
+/vendor/cua-driver/crates/*/target/
+/vendor/cua-driver/crates/*/Cargo.lock
