@@ -49,8 +49,9 @@ use super::reconnect::{ReconnectGates, ReconnectKey};
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::semantic::{
     build_dom_index, build_layout_index, compose_accessibility_tree, parse_viewport,
-    OmissionCounts, SemanticDocument, SemanticNode, DEFAULT_SEMANTIC_NODE_BUDGET,
-    SEMANTIC_COMPUTED_STYLES,
+    summarize_content, truncate_digest_text, ContentSummary, DigestControl, OmissionCounts,
+    SemanticDocument, SemanticNode, DEFAULT_SEMANTIC_NODE_BUDGET, MAX_DIGEST_CONTENT_CHARS,
+    MAX_DIGEST_CONTROLS, MAX_DIGEST_CONTROL_TEXT_CHARS, SEMANTIC_COMPUTED_STYLES,
 };
 use super::store::{
     format_ref, BrowserStore, BrowserVisibility, FrameIdentity, FrameKind, FrameRef, RefEntry,
@@ -76,7 +77,12 @@ pub struct BrowserEngine {
     pub(crate) platform: Arc<dyn BrowserPlatform>,
     pub(crate) store: BrowserStore,
     pub(crate) pool: CdpPool,
+    pub(crate) prepare_gates: super::keyed_gates::KeyedGates<(String, String)>,
     pub(crate) managed_browsers: ManagedBrowsers,
+    /// Fresh isolated browser launches used per task `(session, transport
+    /// owner)`. Capped at [`super::prepare::MAX_FRESH_ISOLATED_LAUNCHES_PER_TASK`]
+    /// and cleared when the task's session ends.
+    pub(crate) isolated_launches: Mutex<HashMap<(String, String), usize>>,
     pub(crate) existing_profile_grants: ExistingProfileGrants,
     pub(crate) approval_broker: Arc<crate::consent::ApprovalBroker>,
     pub(crate) protected_resource_ownership: Arc<crate::consent::ProtectedResourceOwnershipStore>,
@@ -423,7 +429,9 @@ fn replace_dom_node(value: &mut Value, backend_node_id: i64, replacement: &Value
 pub(crate) struct SnapshotOutcome {
     pub snapshot_id: u64,
     pub url: String,
+    pub title: String,
     pub refs: Vec<(String, RefEntry)>,
+    pub digest_content_summary: String,
     pub truncated: bool,
     pub oopif: OopifStatus,
 }
@@ -440,6 +448,11 @@ pub(crate) struct SemanticSnapshotOutcome {
     pub outline: String,
     pub refs: Vec<SemanticListedRef>,
     pub content_refs: Vec<SemanticListedRef>,
+    /// Compact, high-signal page digest: primary interactive controls and a
+    /// bounded content summary, returned on every snapshot so one read is
+    /// enough to orient on the page.
+    pub digest_controls: Vec<DigestControl>,
+    pub digest_content_summary: String,
     pub complete: bool,
     pub scope: &'static str,
     pub selected_nodes: usize,
@@ -679,7 +692,9 @@ impl BrowserEngine {
             platform,
             store: BrowserStore::new(),
             pool: CdpPool::new(),
+            prepare_gates: Default::default(),
             managed_browsers: Default::default(),
+            isolated_launches: Default::default(),
             existing_profile_grants: ExistingProfileGrants::new(),
             approval_broker,
             protected_resource_ownership,
@@ -2110,6 +2125,7 @@ impl BrowserEngine {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let title = live_title(&conn, &tab.cdp_target_id, &tab.title).await;
 
         // Frame/document identity for the tab session's local frames.
         // Unsupported degrades to the v1-compat main-frame-only path.
@@ -2124,6 +2140,12 @@ impl BrowserEngine {
             .get("frameId")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let mut summary = ContentSummary::new(MAX_DIGEST_CONTENT_CHARS);
+        summary.collect_dom(&root, &|id| {
+            local_tree
+                .as_ref()
+                .is_some_and(|tree| tree.frames.contains_key(id))
+        });
         collect_interactive(&root, root_frame_id.as_deref(), true, &mut collected);
 
         let mut entries: Vec<RefEntry> = Vec::new();
@@ -2190,6 +2212,7 @@ impl BrowserEngine {
                             .get("frameId")
                             .and_then(Value::as_str)
                             .map(str::to_owned);
+                        summary.collect_dom(&child_root, &|id| child_tree.frames.contains_key(id));
                         let mut child_collected = Vec::new();
                         collect_interactive(
                             &child_root,
@@ -2294,7 +2317,9 @@ impl BrowserEngine {
         Ok(SnapshotOutcome {
             snapshot_id,
             url,
+            title,
             refs: listed,
+            digest_content_summary: summary.finish(),
             truncated,
             oopif,
         })
@@ -2496,6 +2521,7 @@ impl BrowserEngine {
         snapshot_id: u64,
         url: String,
         title: String,
+        content_summary: String,
         page: super::semantic::SemanticPage,
         document_complete: bool,
         scope: &'static str,
@@ -2523,6 +2549,31 @@ impl BrowserEngine {
             }
         }
         let complete = document_complete && page.next_offset.is_none();
+        let digest_controls = refs
+            .iter()
+            .filter(|listed| listed.node.name.is_some() || listed.node.value.is_some())
+            .take(MAX_DIGEST_CONTROLS)
+            .map(|listed| DigestControl {
+                external: listed.external.clone(),
+                role: listed.node.role.clone(),
+                name: listed
+                    .node
+                    .name
+                    .as_deref()
+                    .map(|name| truncate_digest_text(name, MAX_DIGEST_CONTROL_TEXT_CHARS)),
+                value: listed
+                    .node
+                    .value
+                    .as_deref()
+                    .map(|value| truncate_digest_text(value, MAX_DIGEST_CONTROL_TEXT_CHARS)),
+                actions: listed
+                    .node
+                    .actions
+                    .iter()
+                    .map(|action| action.as_str())
+                    .collect(),
+            })
+            .collect();
         (
             SemanticSnapshotOutcome {
                 snapshot_id,
@@ -2531,6 +2582,8 @@ impl BrowserEngine {
                 outline: page.outline,
                 refs,
                 content_refs,
+                digest_controls,
+                digest_content_summary: content_summary,
                 complete,
                 scope,
                 selected_nodes: page.selected_nodes,
@@ -2618,10 +2671,12 @@ impl BrowserEngine {
             };
             let next_offset = page.next_offset;
             let title = document.document_title().unwrap_or(&tab.title).to_owned();
+            let content_summary = summarize_content(&document.nodes, MAX_DIGEST_CONTENT_CHARS);
             let (outcome, new_refs) = self.semantic_outcome(
                 snapshot.id,
                 snapshot.url.clone(),
                 title,
+                content_summary,
                 page,
                 document.complete,
                 "continuation",
@@ -2806,10 +2861,12 @@ impl BrowserEngine {
         } else {
             "viewport"
         };
+        let content_summary = summarize_content(&semantic.nodes, MAX_DIGEST_CONTENT_CHARS);
         let (outcome, refs) = self.semantic_outcome(
             snapshot_id,
             url.clone(),
             title.clone(),
+            content_summary,
             page,
             semantic.complete,
             scope,

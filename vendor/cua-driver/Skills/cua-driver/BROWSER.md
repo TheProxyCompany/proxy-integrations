@@ -159,6 +159,17 @@ or terminates an existing personal profile. The result returns a
 `prepared_pid`; list that process's windows and bind the new `(pid,
 window_id)`.
 
+Within a task, concurrent isolated launches are serialized. Calling
+`browser_prepare` with the same profile mode and name while the task’s
+driver-owned browser is still alive returns
+`action: "reused_isolated_browser"` with the same `prepared_pid` and launches
+nothing new. Fresh isolated launches are capped at 2 per task; a further
+attempt refuses with `browser_launch_cap_reached`, whose detail names the
+reuse recovery. Reuse the bound `target_id`/`tab_id` with `browser_navigate`
+or bind the running window with `get_browser_state(pid, window_id)` instead of
+relaunching. Every `browser_prepare` result also reports `launch_budget`
+(`fresh_launch_cap`, `fresh_launches_used`, `fresh_launches_remaining`).
+
 The result's optional `lifecycle` object describes how long the browser
 process lives: `owner` is `session`, `idle_expires_in_seconds` is how long the
 session may stay idle after this call before it and the browser end,
@@ -326,6 +337,13 @@ the driver cannot return valid viewport metrics and a valid bounded PNG.
 viewport state. Read the compact `outline` for page content, use `refs` only
 for actions declared in each entry's `actions` array, and use `content_refs`
 only to scope later reads. A content ref is not an action capability.
+
+Every snapshot (both `dom_refs_v1` and `semantic_v2`) also returns a compact
+`digest` object: `title`, `url`, `controls` (up to 16 primary interactive
+controls, each with its snapshot `ref`, `role`, `name`, `value`, and
+`actions`), and `content_summary` (a bounded summary of the page's visible
+text, up to 1,200 characters). Read the digest first: one snapshot read should
+orient you on the page instead of a chain of narrow `query` reads.
 
 The snapshot ranks active dialogs and visible controls before near-viewport
 and offscreen content. It excludes CSS-hidden retained state before applying

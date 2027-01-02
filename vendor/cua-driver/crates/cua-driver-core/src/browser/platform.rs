@@ -175,6 +175,9 @@ pub enum PrepareAction {
     RelaunchedBrowser,
     /// The driver launched a separate isolated browser process.
     LaunchedIsolatedBrowser,
+    /// The task already owned a live driver-owned isolated browser; that
+    /// same process was reused and no new process was launched.
+    ReusedIsolatedBrowser,
     /// Attached to a user-owned, already-running profile under a live grant.
     AttachedExistingProfile,
     /// Nothing was done - see `message` on the outcome.
