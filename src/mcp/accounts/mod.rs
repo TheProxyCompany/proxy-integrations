@@ -101,7 +101,11 @@ impl McpToolSurface for MailToolSurface {
     }
 
     fn participant_grant(&self, _: &str) -> ToolGrant {
-        ToolGrant::Seat
+        // A writer seat holds the local writer grant and may PROPOSE mail. The host
+        // still stages a Move and the owner still approves it, and the send
+        // permission still gates delivery. Remote callers arrive through the
+        // tunnel, which narrows them to Seat or Nothing, so guests stay read-only.
+        ToolGrant::Writer
     }
 
     fn allows_unattributed_owner(&self) -> bool {
@@ -116,6 +120,12 @@ impl McpToolSurface for MailToolSurface {
                 | "mail_search_messages"
                 | "mail_get_message"
         )
+    }
+
+    fn map_writer_may_call(&self, name: &str) -> bool {
+        // Every mail tool, including the Move-gated send and draft tools. The
+        // approval host decides delivery, so a writer can only ever propose.
+        self.tools.iter().any(|tool| tool.name == name)
     }
 
     fn server_info(&self) -> ServerInfo {
@@ -153,7 +163,9 @@ impl McpToolSurface for CalendarToolSurface {
     }
 
     fn participant_grant(&self, _: &str) -> ToolGrant {
-        ToolGrant::Seat
+        // Same rule as mail: a writer may propose a Move-gated event, a remote
+        // caller narrowed to Seat may not even see the tool.
+        ToolGrant::Writer
     }
 
     fn allows_unattributed_owner(&self) -> bool {
@@ -168,6 +180,11 @@ impl McpToolSurface for CalendarToolSurface {
                 | "calendar_list_events"
                 | "calendar_search_events"
         )
+    }
+
+    fn map_writer_may_call(&self, name: &str) -> bool {
+        // calendar_create_event reaches the approval host, never the provider.
+        self.tools.iter().any(|tool| tool.name == name)
     }
 
     fn server_info(&self) -> ServerInfo {

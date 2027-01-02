@@ -677,15 +677,11 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
     /// its snapshot, window and process.
     pub fn window_id_for_token(&self, token: &str) -> Option<u64> {
         let (snapshot_id, _) = parse_token(token)?;
-        self.inner
-            .lock()
-            .unwrap()
-            .values()
-            .find_map(|lane| {
-                lane.iter()
-                    .find(|snapshot| snapshot.id == snapshot_id)
-                    .map(|snapshot| snapshot.window_id)
-            })
+        self.inner.lock().unwrap().values().find_map(|lane| {
+            lane.iter()
+                .find(|snapshot| snapshot.id == snapshot_id)
+                .map(|snapshot| snapshot.window_id)
+        })
     }
 
     pub fn resolve(

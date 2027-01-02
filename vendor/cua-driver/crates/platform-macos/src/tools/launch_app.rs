@@ -235,7 +235,11 @@ impl Tool for LaunchAppTool {
         {
             let (bid, app) = (bundle_id.clone(), name.clone());
             let outside = tokio::task::spawn_blocking(move || {
-                super::spaces_tools::running_app_outside_space(bid.as_deref(), app.as_deref(), space_id)
+                super::spaces_tools::running_app_outside_space(
+                    bid.as_deref(),
+                    app.as_deref(),
+                    space_id,
+                )
             });
             if let Ok(Some(pid)) = outside.await {
                 return super::spaces_tools::url_outside_space_refusal(pid);

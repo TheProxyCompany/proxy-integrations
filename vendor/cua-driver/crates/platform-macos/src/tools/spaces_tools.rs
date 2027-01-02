@@ -78,7 +78,11 @@ pub(crate) fn running_app_outside_space(
     let in_space = crate::windows::pid_windows_with_space_snapshot(pid, false)
         .windows
         .iter()
-        .any(|w| w.space_ids.as_deref().is_some_and(|ids| ids.contains(&space_id)));
+        .any(|w| {
+            w.space_ids
+                .as_deref()
+                .is_some_and(|ids| ids.contains(&space_id))
+        });
     (!in_space).then_some(pid)
 }
 
@@ -145,15 +149,18 @@ impl Tool for ListSpacesTool {
     async fn invoke(&self, args: Value) -> ToolResult {
         let sk = session_key_from_args(&args);
         let display_filter = args.opt_str("display_id");
-        let snap = match tokio::task::spawn_blocking(move || SpaceManager::list_spaces(sk.as_deref())).await {
-            Ok(mut s) => {
-                if let Some(ref df) = display_filter {
-                    s.displays.retain(|d| d.display_id.eq_ignore_ascii_case(df));
+        let snap =
+            match tokio::task::spawn_blocking(move || SpaceManager::list_spaces(sk.as_deref()))
+                .await
+            {
+                Ok(mut s) => {
+                    if let Some(ref df) = display_filter {
+                        s.displays.retain(|d| d.display_id.eq_ignore_ascii_case(df));
+                    }
+                    s
                 }
-                s
-            }
-            Err(e) => return ToolResult::error(format!("list_spaces failed: {e}")),
-        };
+                Err(e) => return ToolResult::error(format!("list_spaces failed: {e}")),
+            };
         let mut lines = vec![format!(
             "Active Space: {:?} (displays: {}, session_bound_space_id: {:?})",
             snap.active_space_id,
@@ -161,18 +168,36 @@ impl Tool for ListSpacesTool {
             snap.session_bound_space_id
         )];
         for d in &snap.displays {
-            let tag = if d.is_virtual_agent_display { " [agent-virtual]" } else { "" };
-            lines.push(format!("Display {}{tag} (current_space_id: {:?}):", d.display_id, d.current_space_id));
+            let tag = if d.is_virtual_agent_display {
+                " [agent-virtual]"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "Display {}{tag} (current_space_id: {:?}):",
+                d.display_id, d.current_space_id
+            ));
             for s in &d.spaces {
-                let act = if s.active { " [ACTIVE]" } else if s.current_on_display { " [current]" } else { "" };
-                let lbl = s.label.as_deref().map(|l| format!(" \"{l}\"")).unwrap_or_default();
+                let act = if s.active {
+                    " [ACTIVE]"
+                } else if s.current_on_display {
+                    " [current]"
+                } else {
+                    ""
+                };
+                let lbl = s
+                    .label
+                    .as_deref()
+                    .map(|l| format!(" \"{l}\""))
+                    .unwrap_or_default();
                 lines.push(format!(
                     "  - Space #{} [space_id: {}] ({}){}{} windows={:?}",
                     s.index, s.space_id, s.space_type, lbl, act, s.window_ids
                 ));
             }
         }
-        ToolResult::text(lines.join("\n")).with_structured(serde_json::to_value(&snap).unwrap_or_default())
+        ToolResult::text(lines.join("\n"))
+            .with_structured(serde_json::to_value(&snap).unwrap_or_default())
     }
 }
 
@@ -229,7 +254,9 @@ impl Tool for CreateSpaceTool {
             label: args.opt_str("label"),
             width: args.u64_or("width", 1920) as u32,
             height: args.u64_or("height", 1080) as u32,
-            window_id: args.opt_u64("window_id").and_then(|v| u32::try_from(v).ok()),
+            window_id: args
+                .opt_u64("window_id")
+                .and_then(|v| u32::try_from(v).ok()),
             pid: args.opt_i64("pid").and_then(|v| i32::try_from(v).ok()),
             app_name: args.opt_str("app"),
             session_key: session_key_from_args(&args),
@@ -283,7 +310,9 @@ impl Tool for MoveWindowToSpaceTool {
             Err(e) => return e,
         };
         let req = MoveWindowRequest {
-            window_id: args.opt_u64("window_id").and_then(|v| u32::try_from(v).ok()),
+            window_id: args
+                .opt_u64("window_id")
+                .and_then(|v| u32::try_from(v).ok()),
             pid: args.opt_i64("pid").and_then(|v| i32::try_from(v).ok()),
             app_name: args.opt_str("app"),
             target_space_id: space_id,
@@ -342,7 +371,11 @@ impl Tool for SwitchSpaceTool {
         match tokio::task::spawn_blocking(move || SpaceManager::switch_space(space_id)).await {
             Ok(Ok(out)) => ToolResult::text(format!(
                 "Switched Space {:?} -> {:?} (target={}, method={}, verified={}).",
-                out.previous_space_id, out.active_space_id, out.target_space_id, out.method, out.verified
+                out.previous_space_id,
+                out.active_space_id,
+                out.target_space_id,
+                out.method,
+                out.verified
             ))
             .with_structured(serde_json::to_value(&out).unwrap_or_default()),
             Ok(Err(err)) => space_error_result("switch_space", err),
