@@ -614,7 +614,7 @@ unsafe fn extract_event_record(event_ptr: *mut c_void) -> *mut c_void {
 ///
 /// Returns `true` when `SLEventPostToPid` resolved and the post was attempted.
 /// Returns `false` when the SPI is absent - caller falls back to `CGEvent::post_to_pid`.
-pub fn post_to_pid(pid: pid_t, event_ptr: *mut c_void, attach_auth_message: bool) -> bool {
+pub(crate) fn post_to_pid(pid: pid_t, event_ptr: *mut c_void, attach_auth_message: bool) -> bool {
     let post_fn = match post_to_pid_fn() {
         Some(f) => f,
         None => return false,
@@ -719,9 +719,8 @@ pub fn post_target_window_key_without_raise(target_pid: pid_t, target_wid: u32) 
     }
     let mut focus = focus_record(target_wid);
     focus[0x8A] = 0x01;
-    let mut ok = note_post_status(unsafe {
-        post(target_psn.as_ptr() as *const c_void, focus.as_ptr())
-    });
+    let mut ok =
+        note_post_status(unsafe { post(target_psn.as_ptr() as *const c_void, focus.as_ptr()) });
     for event_kind in [0x01, 0x02] {
         let record = make_key_window_record(target_wid, event_kind);
         ok &= note_post_status(unsafe {

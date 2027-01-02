@@ -4,7 +4,7 @@
 //! `frame` is the element's rectangle in screen coordinates on every platform
 //! (the space of `scope:"desktop"` actions). `screenshot_frame` is the same
 //! rectangle in pixels of the window screenshot returned by the same response
-//! - the space of window-local pointer `x`/`y` - so a caller that grounds on
+//! the space of window-local pointer `x`/`y` - so a caller that grounds on
 //! the screenshot can click an element's centre without knowing the window
 //! origin or the screenshot's downsizing. Each backend supplies the window
 //! origin and the delivered-pixels-per-screen-unit scale of its own capture;

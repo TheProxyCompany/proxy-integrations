@@ -554,22 +554,6 @@ pub(super) fn set_ax_window_position(pid: i32, wid: u32, x: f64, y: f64) -> bool
     set_ax_window_frame(pid, wid, x, y, None)
 }
 
-pub(super) fn set_ax_window_size(pid: i32, wid: u32, w: f64, h: f64) -> bool {
-    use crate::ax::bindings::{kAXValueCGSizeType, AXUIElementSetAttributeValue, AXValueCreate};
-    with_ax_window(pid, wid, |win| unsafe {
-        let mut sz = core_graphics::geometry::CGSize::new(w, h);
-        let val = AXValueCreate(kAXValueCGSizeType, &mut sz as *mut _ as *const c_void);
-        if val.is_null() {
-            return false;
-        }
-        let attr = CFString::new("AXSize");
-        let ok = AXUIElementSetAttributeValue(win, attr.as_concrete_TypeRef(), val as _) == 0;
-        CFRelease(val as _);
-        ok
-    })
-    .unwrap_or(false)
-}
-
 pub(super) fn get_ax_window_fullscreen(pid: i32, wid: u32) -> Option<bool> {
     use crate::ax::bindings::AXUIElementCopyAttributeValue;
     with_ax_window(pid, wid, |win| unsafe {
