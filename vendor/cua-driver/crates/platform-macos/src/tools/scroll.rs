@@ -121,11 +121,6 @@ fn compute_scroll_deltas(
     (dy, dx, ticks, total_px)
 }
 
-#[cfg(test)]
-fn norm_to_pixel(norm: f64, dim: f64) -> f64 {
-    super::click::target_helpers::norm_to_pixel(norm, dim)
-}
-
 fn resolve_normalized_scroll_args(state: &ToolState, args: &mut Value) -> Result<(), ToolResult> {
     super::click::target_helpers::resolve_normalized_xy_args("scroll", state, args)
 }
@@ -918,7 +913,10 @@ impl Tool for ScrollTool {
                             let do_it = move || -> anyhow::Result<()> {
                                 if !fg {
                                     if let Some(w) = wid {
-                                        let _ = crate::input::focus_enforcer::enforce_background_focus(pid, w);
+                                        let _ =
+                                            crate::input::focus_enforcer::enforce_background_focus(
+                                                pid, w,
+                                            );
                                         if let Some(b) = crate::windows::window_bounds_by_id(w) {
                                             return crate::input::mouse::scroll_pixel_background(
                                                 pid,

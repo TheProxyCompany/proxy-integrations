@@ -163,10 +163,6 @@ pub struct SckitVideoBackend {
 }
 
 impl SckitVideoBackend {
-    fn start(output_path: &Path) -> anyhow::Result<Self> {
-        Self::start_window(output_path, None)
-    }
-
     fn start_window(output_path: &Path, window_id: Option<u32>) -> anyhow::Result<Self> {
         if let Some(parent) = output_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {

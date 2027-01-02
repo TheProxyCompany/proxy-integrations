@@ -442,7 +442,7 @@ impl Dispatcher {
 /// Register the NSWorkspace.didActivateApplicationNotification observer.
 ///
 /// The returned token and the queue are intentionally `mem::forget`-leaked
-/// - the singleton is process-lifetime, so we never tear the observer
+/// the singleton is process-lifetime, so we never tear the observer
 /// down. Forgetting avoids having to thread `!Send` `Retained<...>`
 /// handles through `FocusStealPreventer` (which lives in `Arc<...>` /
 /// `OnceLock<...>` and therefore needs to be `Send + Sync`).

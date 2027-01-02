@@ -256,8 +256,7 @@ where
     }
     let mut max_w = base_img.width();
     let mut max_h = base_img.height();
-    let mut prepared: Vec<(ImageBuffer<Rgba<u8>, Vec<u8>>, i64, i64)> =
-        Vec::with_capacity(children.len());
+    let mut prepared: Vec<(image::RgbaImage, i64, i64)> = Vec::with_capacity(children.len());
 
     for child in children {
         let Ok(child_png) = capture_child(child.window_id) else {
