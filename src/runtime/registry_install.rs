@@ -13,6 +13,17 @@ type CuratedIntegrationRow = (
     Option<String>,
 );
 
+/// Prepared MCP install payload separated from `mcp.json` disk I/O and SQLite writes.
+#[derive(Debug, Clone)]
+pub struct PreparedMcpInstall {
+    slug: String,
+    server_config: McpServerConfig,
+    display_name: String,
+    description: Option<String>,
+    icon_url: Option<String>,
+    overwrite_metadata_directly: bool,
+}
+
 impl<'a> IntegrationManager<'a> {
     fn get_recommended_auth_type_for_registry_name(
         &self,
@@ -232,8 +243,11 @@ impl<'a> IntegrationManager<'a> {
         Ok(updated)
     }
 
-    /// Install a cached MCP registry entry into mcp.json and sync integrations.
-    pub fn install_registry_entry(&self, name: &str) -> Result<Integration, IntegrationError> {
+    /// Prepare a cached MCP registry entry install (DB reads only; no writes or disk I/O).
+    pub fn prepare_registry_entry_install(
+        &self,
+        name: &str,
+    ) -> Result<PreparedMcpInstall, IntegrationError> {
         let auth_type = self
             .get_recommended_auth_type_for_registry_name(name)?
             .unwrap_or(AuthType::None);
@@ -248,23 +262,6 @@ impl<'a> IntegrationManager<'a> {
                     extract_install_server_config(entry, auth_type)?
                 }
             };
-        // Revive if previously uninstalled
-        self.conn
-            .execute(
-                "UPDATE integrations SET status = 'available' WHERE slug = ? AND status = 'uninstalled'",
-                params![name],
-            )
-            .map_err(|e| IntegrationError::Other(format!("Failed to revive integration: {}", e)))?;
-
-        let data_dir = self.resolve_data_dir()?;
-        let catalog_path = data_dir.join("mcp.json");
-
-        let mut catalog = load_or_create_mcp_catalog(&catalog_path)?;
-        catalog.mcp_servers.insert(name.to_string(), server_config);
-        write_mcp_catalog(&catalog_path, &catalog)?;
-
-        self.sync_from_mcp_catalog(&catalog)?;
-
         let display_name = self
             .get_recommended_display_name_for_registry_name(name)?
             .or_else(|| {
@@ -279,20 +276,98 @@ impl<'a> IntegrationManager<'a> {
         let icon_url = entry.as_ref().and_then(|row| {
             normalize_filter(row.icon_url.as_deref()).map(|value| value.to_string())
         });
-        self.set_display_metadata_by_slug(
-            name,
-            Some(display_name.as_str()),
-            description.as_deref(),
-            icon_url.as_deref(),
-        )?;
+        Ok(PreparedMcpInstall {
+            slug: name.to_string(),
+            server_config,
+            display_name,
+            description,
+            icon_url,
+            overwrite_metadata_directly: false,
+        })
+    }
 
-        self.get_by_slug(name)?.ok_or_else(|| {
+    /// Write a prepared MCP install entry into local `mcp.json` and return the updated catalog.
+    /// Runs disk I/O only so callers can execute it outside any SQLite write lock.
+    pub fn write_prepared_mcp_install_to_catalog(
+        &self,
+        prepared: &PreparedMcpInstall,
+    ) -> Result<McpCatalog, IntegrationError> {
+        let data_dir = self.resolve_data_dir()?;
+        let catalog_path = data_dir.join("mcp.json");
+        let mut catalog = load_or_create_mcp_catalog(&catalog_path)?;
+        catalog
+            .mcp_servers
+            .insert(prepared.slug.clone(), prepared.server_config.clone());
+        write_mcp_catalog(&catalog_path, &catalog)?;
+        Ok(catalog)
+    }
+
+    /// Commit a prepared MCP install into SQLite (pure DB writes; no disk I/O).
+    pub fn commit_prepared_mcp_install_in_db(
+        &self,
+        prepared: &PreparedMcpInstall,
+        catalog: &McpCatalog,
+    ) -> Result<Integration, IntegrationError> {
+        // Revive if previously uninstalled
+        self.conn
+            .execute(
+                "UPDATE integrations SET status = 'available' WHERE slug = ? AND status = 'uninstalled'",
+                params![prepared.slug],
+            )
+            .map_err(|e| IntegrationError::Other(format!("Failed to revive integration: {}", e)))?;
+
+        self.sync_from_mcp_catalog(catalog)?;
+
+        if prepared.overwrite_metadata_directly {
+            let now = Utc::now().to_rfc3339();
+            self.conn
+                .execute(
+                    "UPDATE integrations
+                     SET name = ?,
+                         description = ?,
+                         icon = ?,
+                         updated_at = ?
+                     WHERE slug = ?",
+                    params![
+                        prepared.display_name,
+                        prepared.description,
+                        prepared.icon_url,
+                        now,
+                        prepared.slug
+                    ],
+                )
+                .map_err(|e| {
+                    IntegrationError::Other(format!(
+                        "Failed to persist curated MCP metadata: {}",
+                        e
+                    ))
+                })?;
+        } else {
+            self.set_display_metadata_by_slug(
+                &prepared.slug,
+                Some(prepared.display_name.as_str()),
+                prepared.description.as_deref(),
+                prepared.icon_url.as_deref(),
+            )?;
+        }
+
+        self.get_by_slug(&prepared.slug)?.ok_or_else(|| {
             IntegrationError::Other("Installed integration could not be loaded".to_string())
         })
     }
 
-    /// Install a curated MCP from the synced `mcps` table by `id`.
-    pub fn install_curated_mcp(&self, id: &str) -> Result<Integration, IntegrationError> {
+    /// Install a cached MCP registry entry into mcp.json and sync integrations.
+    pub fn install_registry_entry(&self, name: &str) -> Result<Integration, IntegrationError> {
+        let prepared = self.prepare_registry_entry_install(name)?;
+        let catalog = self.write_prepared_mcp_install_to_catalog(&prepared)?;
+        self.commit_prepared_mcp_install_in_db(&prepared, &catalog)
+    }
+
+    /// Prepare a curated MCP install from the synced `mcps` table (DB reads only).
+    pub fn prepare_curated_mcp_install(
+        &self,
+        id: &str,
+    ) -> Result<PreparedMcpInstall, IntegrationError> {
         let row: Option<CuratedIntegrationRow> = self
             .conn
             .query_row(
@@ -421,23 +496,6 @@ impl<'a> IntegrationManager<'a> {
             }
         };
 
-        // Revive if previously uninstalled
-        self.conn
-            .execute(
-                "UPDATE integrations SET status = 'available' WHERE slug = ? AND status = 'uninstalled'",
-                params![id],
-            )
-            .map_err(|e| IntegrationError::Other(format!("Failed to revive integration: {}", e)))?;
-
-        let data_dir = self.resolve_data_dir()?;
-        let catalog_path = data_dir.join("mcp.json");
-
-        let mut catalog = load_or_create_mcp_catalog(&catalog_path)?;
-        catalog.mcp_servers.insert(id.to_string(), server_config);
-        write_mcp_catalog(&catalog_path, &catalog)?;
-
-        self.sync_from_mcp_catalog(&catalog)?;
-
         let display_name = {
             let trimmed = raw_name.trim();
             if trimmed.is_empty() {
@@ -449,24 +507,21 @@ impl<'a> IntegrationManager<'a> {
         let description =
             normalize_filter(raw_description.as_deref()).map(|value| value.to_string());
         let icon_url = normalize_filter(raw_icon_url.as_deref()).map(|value| value.to_string());
-        let now = Utc::now().to_rfc3339();
-        self.conn
-            .execute(
-                "UPDATE integrations
-                 SET name = ?,
-                     description = ?,
-                     icon = ?,
-                     updated_at = ?
-                 WHERE slug = ?",
-                params![display_name, description, icon_url, now, id],
-            )
-            .map_err(|e| {
-                IntegrationError::Other(format!("Failed to persist curated MCP metadata: {}", e))
-            })?;
-
-        self.get_by_slug(id)?.ok_or_else(|| {
-            IntegrationError::Other("Installed integration could not be loaded".to_string())
+        Ok(PreparedMcpInstall {
+            slug: id.to_string(),
+            server_config,
+            display_name,
+            description,
+            icon_url,
+            overwrite_metadata_directly: true,
         })
+    }
+
+    /// Install a curated MCP from the synced `mcps` table by `id`.
+    pub fn install_curated_mcp(&self, id: &str) -> Result<Integration, IntegrationError> {
+        let prepared = self.prepare_curated_mcp_install(id)?;
+        let catalog = self.write_prepared_mcp_install_to_catalog(&prepared)?;
+        self.commit_prepared_mcp_install_in_db(&prepared, &catalog)
     }
 
     /// Sync integration configuration from the file-based MCP catalog.

@@ -35,6 +35,7 @@ pub use providers::{
     provider_oauth_config,
 };
 pub use registry::{fetch_registry, fetch_registry_with_default_client};
+pub use registry_install::PreparedMcpInstall;
 pub use schema::{
     AuthType, CloudAccount, EnvVarMeta, Integration, IntegrationStatus, RegistryEntry, Transport,
     TransportConfig,
