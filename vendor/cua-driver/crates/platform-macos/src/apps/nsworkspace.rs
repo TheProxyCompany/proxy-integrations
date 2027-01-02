@@ -97,7 +97,7 @@ pub enum LaunchError {
 /// ```swift
 /// NSWorkspace.shared.open(appURL, configuration: cfg) { app, err in … }
 /// ```
-/// - the URL points to a `.app` bundle, NSWorkspace launches it,
+/// the URL points to a `.app` bundle, NSWorkspace launches it,
 /// `activates = false` keeps the prior frontmost app on top, and the
 /// `oapp` AppleEvent attached to `cfg.appleEvent` triggers window creation
 /// on cold launch.
