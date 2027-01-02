@@ -693,10 +693,7 @@ pub fn activate_or_revive_session_for_owner(
         }
         if revived {
             ended.remove(session_id);
-            idle_ended_sessions()
-                .lock()
-                .unwrap()
-                .remove(session_id);
+            idle_ended_sessions().lock().unwrap().remove(session_id);
         }
         revived
     };
@@ -1487,10 +1484,7 @@ pub fn recreates_on_next_call(session_id: &str, owner_transport: &str) -> bool {
     ended
         .get(session_id)
         .is_some_and(|owner| owner.as_deref() == Some(owner_transport))
-        && idle_ended_sessions()
-            .lock()
-            .unwrap()
-            .contains(session_id)
+        && idle_ended_sessions().lock().unwrap().contains(session_id)
 }
 
 /// Whether termination has been requested for a runtime-private lifecycle.
@@ -1529,10 +1523,7 @@ pub fn revive_session(session_id: &str) -> bool {
         return false;
     }
     let mut ended = ended_sessions().lock().unwrap();
-    idle_ended_sessions()
-        .lock()
-        .unwrap()
-        .remove(session_id);
+    idle_ended_sessions().lock().unwrap().remove(session_id);
     ended.remove(session_id).is_some()
 }
 
@@ -1587,10 +1578,7 @@ pub fn revive_session_for_owner(
         None if owner_transport != session_id => Err("session is not available to this transport"),
         _ => {
             ended.remove(session_id);
-            idle_ended_sessions()
-                .lock()
-                .unwrap()
-                .remove(session_id);
+            idle_ended_sessions().lock().unwrap().remove(session_id);
             Ok(true)
         }
     }
@@ -2254,7 +2242,7 @@ mod tests {
         let _hook = register_scoped_fallible_session_end_hook("idle-recreate-test", move |id| {
             if id == observed
                 && failures_for_hook
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                         left.checked_sub(1)
                     })
                     .is_ok()
