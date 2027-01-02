@@ -2870,7 +2870,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.20",
- "tokio",
  "tracing",
  "urlencoding",
  "uuid",
@@ -2879,7 +2878,7 @@ dependencies = [
 [[package]]
 name = "proxy-node-server"
 version = "0.0.0"
-source = "git+https://github.com/TheProxyCompany/proxy-node-server?rev=115a6434b79f730a2bf16093485e0a853a8a5526#115a6434b79f730a2bf16093485e0a853a8a5526"
+source = "git+https://github.com/TheProxyCompany/proxy-node-server?rev=0796963df82a53169ebbf2dc753fe3c21dfd9537#0796963df82a53169ebbf2dc753fe3c21dfd9537"
 dependencies = [
  "async-trait",
  "axum",
