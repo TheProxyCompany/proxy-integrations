@@ -46,12 +46,12 @@ impl Tool for GetScreenSizeTool {
             None => ("Main display", main_screen_size()),
         };
         match size {
-            Some((w, h, scale)) => {
-                ToolResult::text(format!("✅ {label}: {w}x{h} points @ {scale}x"))
-                    .with_structured(serde_json::json!({
-                        "width": w, "height": h, "scale_factor": scale,
-                    }))
-            }
+            Some((w, h, scale)) => ToolResult::text(format!(
+                "✅ {label}: {w}x{h} points @ {scale}x"
+            ))
+            .with_structured(serde_json::json!({
+                "width": w, "height": h, "scale_factor": scale,
+            })),
             None => ToolResult::error("No main display detected."),
         }
     }
