@@ -517,8 +517,17 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
+        codes: &["write_value_unconfirmed"],
+        build: |c| {
+            RecoveryHint::new("The field value could not be confirmed. Inspect it with page or the AX tree before retrying. Do not append with type_text.").call(c.read_window())
+        },
+    },
+    Rule {
         codes: &["write_not_applied", "set_value_unavailable"],
-        build: |_| {
+        build: |c| {
+            if c.structured.get("surface").and_then(Value::as_str) == Some("web") {
+                return RecoveryHint::new("Inspect the web input with page. If empty, use type_text or browser_type instead.");
+            }
             RecoveryHint::new(format!(
                 "The control did not take that value. Click it and use type_text, or use a keyboard \
                  shortcut. Bring the window forward {FOREGROUND_CONDITION}."
